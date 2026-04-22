@@ -2,7 +2,7 @@ pipeline {
     agent any
 
     parameters {
-        string(name: 'REPO_URL', defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git', description: 'URL de tu repositorio')
+        string(name: 'REPO_URL', defaultValue: 'https://github.com/williamromero-web/devsecops_GuanteraFront.git', description: 'URL de tu repositorio')
         string(name: 'GIT_CREDENTIALS', defaultValue: 'github-token', description: 'ID de la credencial en Jenkins')
         string(name: 'BRANCH_NAME', defaultValue: 'main', description: 'Rama a escanear')
     }
@@ -11,6 +11,7 @@ pipeline {
         REPORT_DIR = "devsecops-reports-output"
         SONAR_HOST_URL_LOCAL = "http://sonarqube:9000"
         SONAR_TOKEN = credentials('sonar-token')
+        NVD_API_KEY = credentials('NVD-API-Key')
     }
 
     stages {
@@ -153,13 +154,22 @@ pipeline {
                                 tar -xzf gitleaks.tar.gz gitleaks
                                 rm gitleaks.tar.gz
                             fi
+                            
+                            echo "🥷 Ocultando archivos temporalmente..."
+                            # Movemos tus herramientas fuera del alcance de Gitleaks
+                            mv devsecops /tmp/devsecops_${BUILD_NUMBER} || true
+                            mv Jenkinsfile /tmp/Jenkinsfile_${BUILD_NUMBER} || true
+
                             echo "⚙️ Ejecutando Gitleaks..."
-                            # EXCLUSIÓN: Historial (--no-git) y rutas específicas (devsecops, Jenkinsfile)
+                            # Gitleaks escanea un directorio limpio, pensando que tus scripts no existen
                             ./gitleaks detect --source="." --no-git \
-                                --exclude-path="devsecops" \
-                                --exclude-path="Jenkinsfile" \
                                 --report-path="${REPORT_DIR}/security/gitleaks-report.json" \
                                 --report-format=json || true
+
+                            echo "🪄 Restaurando archivos..."
+                            # Devolvemos todo a su lugar para que los siguientes stages puedan usarlos
+                            mv /tmp/devsecops_${BUILD_NUMBER} devsecops || true
+                            mv /tmp/Jenkinsfile_${BUILD_NUMBER} Jenkinsfile || true
                             '''
                         }
                     }
@@ -188,7 +198,6 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                     REPO_NAME=$(basename -s .git ${REPO_URL})
-                    API_KEY="NVD-API-Key"
                     
                     echo "🚀 Iniciando OWASP SCA (Este proceso tardará la primera vez)..."
                     
