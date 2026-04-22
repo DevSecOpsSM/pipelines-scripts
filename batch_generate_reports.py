@@ -13,13 +13,20 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 class DevSecOpsReportBatch:
+    # 🌟 CONSTANTES PARA EVITAR CODE SMELLS (Literales duplicados) 🌟
+    MSG_MISSING_JSON = "JSON no encontrado o vacío"
+    MSG_TIMEOUT = "Timeout después de 5 minutos"
+    ST_SUCCESS = "success"
+    ST_SKIPPED = "skipped"
+    ST_ERROR = "error"
+
     def __init__(self, report_dir="devsecops-reports-output", sonar_url="http://sonarqube:9000", sonar_token="", project_key=""):
-            self.report_dir = Path(report_dir)
-            self.sonar_url = sonar_url
-            self.sonar_token = sonar_token
-            self.project_key = project_key
-            self.max_workers = 4
-            self.results = {}
+        self.report_dir = Path(report_dir)
+        self.sonar_url = sonar_url
+        self.sonar_token = sonar_token
+        self.project_key = project_key
+        self.max_workers = 4
+        self.results = {}
         
     def generate_kics_pdf(self):
         """Generar PDF de KICS"""
@@ -27,7 +34,7 @@ class DevSecOpsReportBatch:
         pdf_file = self.report_dir / "security" / "KICS_Análisis_Seguridad_Infraestructura.pdf"
         
         if not json_file.exists() or json_file.stat().st_size == 0:
-            return {"status": "skipped", "reason": "JSON no encontrado o vacío"}
+            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
         
         try:
             cmd = [
@@ -39,16 +46,16 @@ class DevSecOpsReportBatch:
             
             if result.returncode == 0:
                 return {
-                    "status": "success",
+                    "status": self.ST_SUCCESS,
                     "pdf": str(pdf_file),
                     "size_mb": pdf_file.stat().st_size / (1024 * 1024)
                 }
             else:
-                return {"status": "error", "error": result.stderr}
+                return {"status": self.ST_ERROR, "error": result.stderr}
         except subprocess.TimeoutExpired:
-            return {"status": "error", "error": "Timeout después de 5 minutos"}
+            return {"status": self.ST_ERROR, "error": self.MSG_TIMEOUT}
         except Exception as e:
-            return {"status": "error", "error": str(e)}
+            return {"status": self.ST_ERROR, "error": str(e)}
     
     def generate_owasp_pdf(self):
         """Generar PDF de OWASP Dependency Check"""
@@ -56,7 +63,7 @@ class DevSecOpsReportBatch:
         pdf_file = self.report_dir / "dependency-check" / "OWASP_Análisis_Dependencias.pdf"
         
         if not json_file.exists() or json_file.stat().st_size == 0:
-            return {"status": "skipped", "reason": "JSON no encontrado o vacío"}
+            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
         
         try:
             cmd = [
@@ -68,16 +75,16 @@ class DevSecOpsReportBatch:
             
             if result.returncode == 0:
                 return {
-                    "status": "success",
+                    "status": self.ST_SUCCESS,
                     "pdf": str(pdf_file),
                     "size_mb": pdf_file.stat().st_size / (1024 * 1024)
                 }
             else:
-                return {"status": "error", "error": result.stderr}
+                return {"status": self.ST_ERROR, "error": result.stderr}
         except subprocess.TimeoutExpired:
-            return {"status": "error", "error": "Timeout después de 5 minutos"}
+            return {"status": self.ST_ERROR, "error": self.MSG_TIMEOUT}
         except Exception as e:
-            return {"status": "error", "error": str(e)}
+            return {"status": self.ST_ERROR, "error": str(e)}
         
     def generate_gitleaks_pdf(self):
         """Generar PDF de Gitleaks"""
@@ -85,38 +92,38 @@ class DevSecOpsReportBatch:
         pdf_file = self.report_dir / "security" / "Gitleaks_Analisis_Secretos.pdf"
         
         if not json_file.exists() or json_file.stat().st_size == 0:
-            return {"status": "skipped", "reason": "JSON no encontrado o vacío"}
+            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
         
         try:
             cmd = ["python3", "gitleaks_to_pdf_report.py", str(json_file), str(pdf_file)]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             
             if result.returncode == 0:
-                return {"status": "success", "pdf": str(pdf_file), "size_mb": pdf_file.stat().st_size / (1024 * 1024)}
+                return {"status": self.ST_SUCCESS, "pdf": str(pdf_file), "size_mb": pdf_file.stat().st_size / (1024 * 1024)}
             else:
                 error_msg = result.stderr.strip() or result.stdout.strip()
-                return {"status": "error", "error": error_msg}
+                return {"status": self.ST_ERROR, "error": error_msg}
         except Exception as e:
-            return {"status": "error", "error": str(e)}
+            return {"status": self.ST_ERROR, "error": str(e)}
 
     def generate_sonarqube_pdf(self):
         """Generar PDF de SonarQube"""
         pdf_file = self.report_dir / "sonarqube" / "SonarQube_Analisis_Calidad.pdf"
         
         if not self.sonar_token or not self.project_key:
-            return {"status": "skipped", "reason": "Faltan credenciales o llaves de SonarQube"}
+            return {"status": self.ST_SKIPPED, "reason": "Faltan credenciales o llaves de SonarQube"}
         
         try:
             cmd = ["python3", "sonarqube_to_pdf_report.py", self.sonar_url, self.sonar_token, self.project_key, str(pdf_file)]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
             
             if result.returncode == 0:
-                return {"status": "success", "pdf": str(pdf_file), "size_mb": pdf_file.stat().st_size / (1024 * 1024)}
+                return {"status": self.ST_SUCCESS, "pdf": str(pdf_file), "size_mb": pdf_file.stat().st_size / (1024 * 1024)}
             else:
                 error_msg = result.stderr.strip() or result.stdout.strip()
-                return {"status": "error", "error": error_msg}
+                return {"status": self.ST_ERROR, "error": error_msg}
         except Exception as e:
-            return {"status": "error", "error": str(e)}
+            return {"status": self.ST_ERROR, "error": str(e)}
     
     def generate_summary_html(self):
         """Generar HTML de resumen"""
@@ -175,31 +182,6 @@ class DevSecOpsReportBatch:
                     display: flex;
                     align-items: center;
                     gap: 10px;
-                }}
-                .status-success {{
-                    color: #27ae60;
-                    font-weight: bold;
-                }}
-                .status-error {{
-                    color: #e74c3c;
-                    font-weight: bold;
-                }}
-                .status-skipped {{
-                    color: #95a5a6;
-                    font-weight: bold;
-                }}
-                .pdf-link {{
-                    display: inline-block;
-                    background: #667eea;
-                    color: white;
-                    padding: 10px 20px;
-                    border-radius: 5px;
-                    text-decoration: none;
-                    margin-top: 10px;
-                    transition: background 0.3s;
-                }}
-                .pdf-link:hover {{
-                    background: #764ba2;
                 }}
                 .file-info {{
                     background: white;
@@ -298,45 +280,43 @@ class DevSecOpsReportBatch:
         return str(summary_file)
     
     def _format_result(self, report_type):
-            """Formatear resultado para HTML mostrando la ruta del archivo"""
-            result = self.results.get(report_type, {})
-            status = result.get('status', 'unknown')
+        """Formatear resultado para HTML mostrando la ruta del archivo"""
+        result = self.results.get(report_type, {})
+        status = result.get('status', 'unknown')
+        
+        if status == self.ST_SUCCESS:
+            pdf_path = result.get('pdf', '')
+            size = result.get('size_mb', 0)
             
-            if status == 'success':
-                pdf_path = result.get('pdf', '')
-                size = result.get('size_mb', 0)
-                
-                # Limpiamos la ruta para mostrarla de forma amigable (ej: /devsecops-reports-output/...)
-                # Si la ruta empieza con '../', se la quitamos para la visualización
-                display_path = str(pdf_path).replace('../', '/')
-                if not display_path.startswith('/'):
-                    display_path = '/' + display_path
+            display_path = str(pdf_path).replace('../', '/')
+            if not display_path.startswith('/'):
+                display_path = '/' + display_path
 
-                return f"""
-                <div style="color: #27ae60; margin-top: 10px;">
-                    <strong>✓ Generado exitosamente</strong>
-                    <div class="file-info" style="border-left: 3px solid #27ae60; background: #f0fff4;">
-                        <strong>Ubicación:</strong> <code style="color: #2c3e50;">{display_path}</code><br>
-                        <strong>Tamaño:</strong> {size:.2f} MB
-                    </div>
+            return f"""
+            <div style="color: #27ae60; margin-top: 10px;">
+                <strong>✓ Generado exitosamente</strong>
+                <div class="file-info" style="border-left: 3px solid #27ae60; background: #f0fff4;">
+                    <strong>Ubicación:</strong> <code style="color: #2c3e50;">{display_path}</code><br>
+                    <strong>Tamaño:</strong> {size:.2f} MB
                 </div>
-                """
-            elif status == 'skipped':
-                reason = result.get('reason', 'No especificado')
-                return f'<div style="color: #95a5a6; margin-top: 10px;"><strong>⊘ Omitido</strong>: {reason}</div>'
-            elif status == 'error':
-                error = result.get('error', 'Error desconocido')
-                return f'<div style="color: #e74c3c; margin-top: 10px;"><strong>✗ Error</strong>: {error[:100]}</div>'
-            else:
-                return '<div style="color: #95a5a6;">Pendiente...</div>'
+            </div>
+            """
+        elif status == self.ST_SKIPPED:
+            reason = result.get('reason', 'No especificado')
+            return f'<div style="color: #95a5a6; margin-top: 10px;"><strong>⊘ Omitido</strong>: {reason}</div>'
+        elif status == self.ST_ERROR:
+            error = result.get('error', 'Error desconocido')
+            return f'<div style="color: #e74c3c; margin-top: 10px;"><strong>✗ Error</strong>: {error[:100]}</div>'
+        else:
+            return '<div style="color: #95a5a6;">Pendiente...</div>'
     
     def process_all(self):
         """Procesar todos los reportes en paralelo"""
-        print(f"\n{'='*70}")
+        # 🌟 CORRECCIÓN DE CODE SMELLS (Uso correcto de strings e interpolación) 🌟
+        print("\n" + "=" * 70)
         print("  PROCESADOR DE REPORTES DevSecOps")
-        print(f"{'='*70}\n")
+        print("=" * 70 + "\n")
         
-        # Verificar que reportlab está instalado
         try:
             import reportlab
         except ImportError:
@@ -346,7 +326,6 @@ class DevSecOpsReportBatch:
         print(f"📁 Directorio de reportes: {self.report_dir}")
         print(f"⚙ Procesadores: {self.max_workers}\n")
         
-        # Procesar en paralelo
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             futures = {
                 executor.submit(self.generate_kics_pdf): "KICS",
@@ -362,32 +341,31 @@ class DevSecOpsReportBatch:
                     self.results[report_name.lower()] = result
                     
                     status = result.get('status', 'unknown')
-                    if status == 'success':
+                    if status == self.ST_SUCCESS:
                         print(f"✓ {report_name}: Generado ({result.get('size_mb', 0):.2f} MB)")
-                    elif status == 'skipped':
+                    elif status == self.ST_SKIPPED:
                         print(f"⊘ {report_name}: {result.get('reason', 'Omitido')}")
                     else:
                         print(f"✗ {report_name}: Error - {result.get('error', 'Desconocido')[:50]}")
                 except Exception as e:
                     print(f"✗ {report_name}: Excepción - {str(e)[:50]}")
         
-        # Generar HTML de resumen
-        print(f"\n📄 Generando resumen HTML...")
+        # Eliminada la 'f' innecesaria del print
+        print("\n📄 Generando resumen HTML...")
         summary_html = self.generate_summary_html()
         print(f"✓ Resumen generado: {summary_html}")
         
-        # Resumen final
-        print(f"\n{'='*70}")
+        print("\n" + "=" * 70)
         print("  PROCESO COMPLETADO")
-        print(f"{'='*70}\n")
+        print("=" * 70 + "\n")
         
         print("📦 Archivos generados:\n")
         for report_type, result in self.results.items():
-            if result.get('status') == 'success':
+            if result.get('status') == self.ST_SUCCESS:
                 print(f"  ✓ {result['pdf']}")
         
         print(f"\n📊 Resumen: {summary_html}")
-        print(f"\n{'='*70}\n")
+        print("\n" + "=" * 70 + "\n")
 
 def main():
     report_dir = sys.argv[1] if len(sys.argv) > 1 else "devsecops-reports-output"

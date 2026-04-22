@@ -147,14 +147,18 @@ class GitleaksReportGenerator:
                     self.secrets = []
                 else:
                     self.secrets = json.loads(data)
+            # CORRECCIÓN: F-string válido (contiene variable)
             print(f"✓ Reporte Gitleaks cargado: {len(self.secrets)} secretos encontrados en total.")
         except FileNotFoundError:
+            # CORRECCIÓN: F-string válido
             print(f"✗ Error crítico: Archivo {self.json_report_path} no encontrado.")
             sys.exit(1)
         except json.JSONDecodeError:
-            print(f"✗ Error crítico: El archivo JSON de Gitleaks está corrupto o mal formado.")
+            # CORRECCIÓN 1: Se eliminó la 'f' porque no hay variables dentro
+            print("✗ Error crítico: El archivo JSON de Gitleaks está corrupto o mal formado.")
             sys.exit(1)
         except Exception as e:
+            # CORRECCIÓN: F-string válido
             print(f"✗ Error inesperado al leer JSON: {str(e)}")
             sys.exit(1)
 
@@ -183,7 +187,8 @@ class GitleaksReportGenerator:
         elements.append(Spacer(1, 0.2*inch))
         
         if self.stats['total'] == 0:
-            summary_text = f"""
+            # CORRECCIÓN 2: Se eliminó la 'f' porque no hay variables en este string HTML
+            summary_text = """
             <b>Estado del Análisis:</b> <font color='#27ae60'><b>SIN HALLAZGOS (APROBADO)</b></font><br/><br/>
             El escaneo de seguridad en busca de secretos expuestos ha concluido exitosamente. 
             No se han detectado credenciales, tokens, llaves privadas ni contraseñas hardcodeadas en el código fuente. 
@@ -192,6 +197,7 @@ class GitleaksReportGenerator:
             elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
             return elements
 
+        # Este f-string está BIEN porque contiene {self.stats['total']} y {self.stats['files_affected']}
         summary_text = f"""
         <b>Estado del Análisis:</b> <font color='#c0392b'><b>FALLIDO (RIESGO CRÍTICO)</b></font><br/>
         <b>Total de Secretos Expuestos:</b> {self.stats['total']}<br/>
@@ -206,7 +212,8 @@ class GitleaksReportGenerator:
         elements.append(Paragraph("PLAN DE REMEDIACIÓN INMEDIATA", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.1*inch))
         
-        recommendations = f"""
+        # CORRECCIÓN 3: Se eliminó la 'f' de las recomendaciones porque es texto estático
+        recommendations = """
         <b>1. Revocación Obligatoria:</b> Considerar todas las credenciales listadas en este reporte como comprometidas. Deben ser revocadas en su origen (AWS, bases de datos, APIs de terceros) de manera inmediata.<br/>
         <b>2. Limpieza de Historial:</b> Eliminar el secreto del commit actual no es suficiente. Se debe utilizar <code>git filter-repo</code> para purgar la credencial de todo el historial de Git.<br/>
         <b>3. Inyección Segura:</b> Implementar el uso de variables de entorno, Azure Key Vault o AWS Secrets Manager para inyectar estos valores en tiempo de despliegue.
