@@ -27,84 +27,62 @@ class DevSecOpsReportBatch:
         self.project_key = project_key
         self.max_workers = 4
         self.results = {}
-        
-    def generate_kics_pdf(self):
-        """Generar PDF de KICS"""
-        json_file = self.report_dir / "security" / "kics-report.json"
-        pdf_file = self.report_dir / "security" / "KICS_Análisis_Seguridad_Infraestructura.pdf"
-        
-        if not json_file.exists() or json_file.stat().st_size == 0:
-            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
-        
+
+    # ==========================================
+    # 🛠️ HELPER METHODS (Eliminan la duplicidad)
+    # ==========================================
+    def _run_script(self, cmd, pdf_file):
+        """Ejecuta el script subyacente y captura el resultado (DRY)"""
         try:
-            cmd = [
-                "python3", "kics_to_pdf_report.py",
-                str(json_file),
-                str(pdf_file)
-            ]
             result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            
             if result.returncode == 0:
                 return {
                     "status": self.ST_SUCCESS,
                     "pdf": str(pdf_file),
                     "size_mb": pdf_file.stat().st_size / (1024 * 1024)
                 }
-            else:
-                return {"status": self.ST_ERROR, "error": result.stderr}
-        except subprocess.TimeoutExpired:
-            return {"status": self.ST_ERROR, "error": self.MSG_TIMEOUT}
-        except Exception as e:
-            return {"status": self.ST_ERROR, "error": str(e)}
-    
-    def generate_owasp_pdf(self):
-        """Generar PDF de OWASP Dependency Check"""
-        json_file = self.report_dir / "dependency-check" / "dependency-check-report.json"
-        pdf_file = self.report_dir / "dependency-check" / "OWASP_Análisis_Dependencias.pdf"
-        
-        if not json_file.exists() or json_file.stat().st_size == 0:
-            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
-        
-        try:
-            cmd = [
-                "python3", "owasp_to_pdf_report.py",
-                str(json_file),
-                str(pdf_file)
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            
-            if result.returncode == 0:
-                return {
-                    "status": self.ST_SUCCESS,
-                    "pdf": str(pdf_file),
-                    "size_mb": pdf_file.stat().st_size / (1024 * 1024)
-                }
-            else:
-                return {"status": self.ST_ERROR, "error": result.stderr}
-        except subprocess.TimeoutExpired:
-            return {"status": self.ST_ERROR, "error": self.MSG_TIMEOUT}
-        except Exception as e:
-            return {"status": self.ST_ERROR, "error": str(e)}
-        
-    def generate_gitleaks_pdf(self):
-        """Generar PDF de Gitleaks"""
-        json_file = self.report_dir / "security" / "gitleaks-report.json"
-        pdf_file = self.report_dir / "security" / "Gitleaks_Analisis_Secretos.pdf"
-        
-        if not json_file.exists() or json_file.stat().st_size == 0:
-            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
-        
-        try:
-            cmd = ["python3", "gitleaks_to_pdf_report.py", str(json_file), str(pdf_file)]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            
-            if result.returncode == 0:
-                return {"status": self.ST_SUCCESS, "pdf": str(pdf_file), "size_mb": pdf_file.stat().st_size / (1024 * 1024)}
             else:
                 error_msg = result.stderr.strip() or result.stdout.strip()
                 return {"status": self.ST_ERROR, "error": error_msg}
+        except subprocess.TimeoutExpired:
+            return {"status": self.ST_ERROR, "error": self.MSG_TIMEOUT}
         except Exception as e:
             return {"status": self.ST_ERROR, "error": str(e)}
+
+    def _run_with_json_check(self, script_name, json_file, pdf_file):
+        """Valida la existencia del JSON y luego ejecuta el script (DRY)"""
+        if not json_file.exists() or json_file.stat().st_size == 0:
+            return {"status": self.ST_SKIPPED, "reason": self.MSG_MISSING_JSON}
+        
+        cmd = ["python3", script_name, str(json_file), str(pdf_file)]
+        return self._run_script(cmd, pdf_file)
+
+    # ==========================================
+    # 📄 GENERADORES (Ahora son súper limpios)
+    # ==========================================
+    def generate_kics_pdf(self):
+        """Generar PDF de KICS"""
+        return self._run_with_json_check(
+            "kics_to_pdf_report.py",
+            self.report_dir / "security" / "kics-report.json",
+            self.report_dir / "security" / "KICS_Análisis_Seguridad_Infraestructura.pdf"
+        )
+    
+    def generate_owasp_pdf(self):
+        """Generar PDF de OWASP Dependency Check"""
+        return self._run_with_json_check(
+            "owasp_to_pdf_report.py",
+            self.report_dir / "dependency-check" / "dependency-check-report.json",
+            self.report_dir / "dependency-check" / "OWASP_Análisis_Dependencias.pdf"
+        )
+        
+    def generate_gitleaks_pdf(self):
+        """Generar PDF de Gitleaks"""
+        return self._run_with_json_check(
+            "gitleaks_to_pdf_report.py",
+            self.report_dir / "security" / "gitleaks-report.json",
+            self.report_dir / "security" / "Gitleaks_Analisis_Secretos.pdf"
+        )
 
     def generate_sonarqube_pdf(self):
         """Generar PDF de SonarQube"""
@@ -113,18 +91,12 @@ class DevSecOpsReportBatch:
         if not self.sonar_token or not self.project_key:
             return {"status": self.ST_SKIPPED, "reason": "Faltan credenciales o llaves de SonarQube"}
         
-        try:
-            cmd = ["python3", "sonarqube_to_pdf_report.py", self.sonar_url, self.sonar_token, self.project_key, str(pdf_file)]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-            
-            if result.returncode == 0:
-                return {"status": self.ST_SUCCESS, "pdf": str(pdf_file), "size_mb": pdf_file.stat().st_size / (1024 * 1024)}
-            else:
-                error_msg = result.stderr.strip() or result.stdout.strip()
-                return {"status": self.ST_ERROR, "error": error_msg}
-        except Exception as e:
-            return {"status": self.ST_ERROR, "error": str(e)}
+        cmd = ["python3", "sonarqube_to_pdf_report.py", self.sonar_url, self.sonar_token, self.project_key, str(pdf_file)]
+        return self._run_script(cmd, pdf_file)
     
+    # ==========================================
+    # 🌐 HTML Y ORQUESTACIÓN (Sin cambios)
+    # ==========================================
     def generate_summary_html(self):
         """Generar HTML de resumen"""
         summary_file = self.report_dir / "RESUMEN_ANÁLISIS.html"
@@ -312,7 +284,6 @@ class DevSecOpsReportBatch:
     
     def process_all(self):
         """Procesar todos los reportes en paralelo"""
-        # 🌟 CORRECCIÓN DE CODE SMELLS (Uso correcto de strings e interpolación) 🌟
         print("\n" + "=" * 70)
         print("  PROCESADOR DE REPORTES DevSecOps")
         print("=" * 70 + "\n")
@@ -350,7 +321,6 @@ class DevSecOpsReportBatch:
                 except Exception as e:
                     print(f"✗ {report_name}: Excepción - {str(e)[:50]}")
         
-        # Eliminada la 'f' innecesaria del print
         print("\n📄 Generando resumen HTML...")
         summary_html = self.generate_summary_html()
         print(f"✓ Resumen generado: {summary_html}")
