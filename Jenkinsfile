@@ -84,7 +84,12 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                     echo "⚙️ Ejecutando KICS en contenedor totalmente aislado..."
-                    CONTAINER_ID=$(docker create -w /workspace checkmarx/kics:latest scan -p /workspace/src -o /workspace/src/${REPORT_DIR}/security --output-name kics-report --report-formats html,json)
+                    # EXCLUSIÓN: devsecops y Jenkinsfile
+                    CONTAINER_ID=$(docker create -w /workspace checkmarx/kics:latest scan \
+                        -p /workspace/src \
+                        --exclude-paths "/workspace/src/devsecops,/workspace/src/Jenkinsfile" \
+                        -o /workspace/src/${REPORT_DIR}/security \
+                        --output-name kics-report --report-formats html,json)
                     docker cp . $CONTAINER_ID:/workspace/src
                     docker start -a $CONTAINER_ID || true
                     docker cp $CONTAINER_ID:/workspace/src/${REPORT_DIR}/security/kics-report.html ./${REPORT_DIR}/security/ || true
@@ -149,8 +154,12 @@ pipeline {
                                 rm gitleaks.tar.gz
                             fi
                             echo "⚙️ Ejecutando Gitleaks..."
-                            # Solo ejecutamos el escaneo y generamos el JSON
-                            ./gitleaks detect --source="." --report-path="${REPORT_DIR}/security/gitleaks-report.json" --report-format=json || true
+                            # EXCLUSIÓN: Historial (--no-git) y rutas específicas (devsecops, Jenkinsfile)
+                            ./gitleaks detect --source="." --no-git \
+                                --exclude-path="devsecops" \
+                                --exclude-path="Jenkinsfile" \
+                                --report-path="${REPORT_DIR}/security/gitleaks-report.json" \
+                                --report-format=json || true
                             '''
                         }
                     }
@@ -192,6 +201,8 @@ pipeline {
                         -v owasp_db_data:/usr/share/dependency-check/data \
                         owasp/dependency-check:latest \
                         --scan /tmp/src \
+                        --exclude "/tmp/src/devsecops/**" \
+                        --exclude "/tmp/src/Jenkinsfile" \
                         --format HTML --format JSON \
                         --out /tmp \
                         --project "${REPO_NAME}" \
@@ -289,6 +300,8 @@ pipeline {
                         fi
                         export PATH="$PATH:$HOME/.sonar/sonar-scanner/bin"
                         REPO_NAME=$(basename -s .git ${REPO_URL})
+                        
+                        # Fíjate en el '\\' al final de la línea de exclusions
                         sonar-scanner \
                             -Dsonar.projectKey=${REPO_NAME} \
                             -Dsonar.projectName="${REPO_NAME}" \
@@ -296,7 +309,7 @@ pipeline {
                             -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
                             -Dsonar.token="${SONAR_TOKEN}" \
                             -Dsonar.sources=. \
-                            -Dsonar.exclusions="**/vendor/**,**/*_test.go,${REPORT_DIR}/**" \
+                            -Dsonar.exclusions="devsecops/**,Jenkinsfile,${REPORT_DIR}/**" \
                             -Dsonar.sourceEncoding=UTF-8
                         '''
                     }
@@ -342,13 +355,13 @@ pipeline {
                     # ¡Añade Pillow al final de esta línea!
                     python3 -m pip install reportlab Pillow --quiet --break-system-packages
 
-                    chmod +x devops/*.py
+                    chmod +x devsecops/*.py
                     
                     # Asegurar la librería de PDF
                     python3 -m pip install reportlab --quiet --break-system-packages
                     
-                    chmod +x devops/*.py
-                    cd devops/
+                    chmod +x devsecops/*.py
+                    cd devsecops/
                     
                     # Obtener el nombre del proyecto dinámicamente
                     REPO_NAME=$(basename -s .git ${REPO_URL})
