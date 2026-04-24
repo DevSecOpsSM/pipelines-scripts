@@ -348,9 +348,6 @@ class GitleaksReportGenerator:
             # Título del hallazgo con la etiqueta añadida
             elements.append(Paragraph(f"<b>{idx}. {rule}</b> {ghost_badge}", self.styles['Heading3']))
             
-            # Título del hallazgo
-            elements.append(Paragraph(f"<b>{idx}. {rule}</b>", self.styles['Heading3']))
-            
             # Metadatos del hallazgo
             details = f"""
             <b>Archivo Afectado:</b> {file_path}<br/>
