@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Script auxiliar para procesar múltiples reportes DevSecOps en paralelo
-Genera PDFs de KICS, OWASP y otros reportes automáticamente
+Genera PDFs de KICS, OWASP, Trivy, Gitleaks y SonarQube automáticamente
 """
 
 import os
@@ -25,7 +25,8 @@ class DevSecOpsReportBatch:
         self.sonar_url = sonar_url
         self.sonar_token = sonar_token
         self.project_key = project_key
-        self.max_workers = 4
+        # Aumentamos los workers a 5 para que Trivy también corra en paralelo
+        self.max_workers = 5 
         self.results = {}
 
     # ==========================================
@@ -75,6 +76,15 @@ class DevSecOpsReportBatch:
             self.report_dir / "dependency-check" / "dependency-check-report.json",
             self.report_dir / "dependency-check" / "OWASP_Análisis_Dependencias.pdf"
         )
+
+    # NUEVO: Generador para Trivy
+    def generate_trivy_pdf(self):
+        """Generar PDF de Trivy Security Scan"""
+        return self._run_with_json_check(
+            "trivy_to_pdf_report.py",
+            self.report_dir / "security" / "trivy-report.json",
+            self.report_dir / "security" / "Trivy_Análisis_Dependencias.pdf"
+        )
         
     def generate_gitleaks_pdf(self):
         """Generar PDF de Gitleaks"""
@@ -95,7 +105,7 @@ class DevSecOpsReportBatch:
         return self._run_script(cmd, pdf_file)
     
     # ==========================================
-    # 🌐 HTML Y ORQUESTACIÓN (Sin cambios)
+    # 🌐 HTML Y ORQUESTACIÓN 
     # ==========================================
     def generate_summary_html(self):
         """Generar HTML de resumen"""
@@ -223,6 +233,12 @@ class DevSecOpsReportBatch:
                         <p>Software Composition Analysis (SCA) de las dependencias del proyecto</p>
                         {self._format_result('owasp')}
                     </div>
+
+                    <div class="report-section">
+                        <h2>🛡️ Trivy - Análisis de Seguridad Universal</h2>
+                        <p>Escaneo avanzado de vulnerabilidades en dependencias y sistema de archivos (SCA)</p>
+                        {self._format_result('trivy')}
+                    </div>
                     
                     <div class="report-section">
                         <h2>🕵️‍♂️ Gitleaks - Análisis de Secretos</h2>
@@ -298,9 +314,11 @@ class DevSecOpsReportBatch:
         print(f"⚙ Procesadores: {self.max_workers}\n")
         
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            # NUEVO: Añadido Trivy al diccionario de futuros
             futures = {
                 executor.submit(self.generate_kics_pdf): "KICS",
                 executor.submit(self.generate_owasp_pdf): "OWASP",
+                executor.submit(self.generate_trivy_pdf): "TRIVY", 
                 executor.submit(self.generate_gitleaks_pdf): "GITLEAKS",
                 executor.submit(self.generate_sonarqube_pdf): "SONARQUBE"
             }

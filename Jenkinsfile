@@ -197,7 +197,7 @@ pipeline {
             }
         }
 
-        // --- SEGURIDAD DE SECRETOS (GITLEAKS) ---
+        // --- SEGURIDAD DE SECRETOS (GITLEAKS - MODO HISTORIAL) ---
         stage('🔑 Gitleaks Analysis') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
@@ -208,15 +208,13 @@ pipeline {
                         tar -xzf gitleaks.tar.gz gitleaks && rm gitleaks.tar.gz
                     fi
 
-                    echo "⚙️ Ejecutando Gitleaks (Modo Snapshot/Estado Actual)..."
-                    
-                    # Usamos --no-git para ignorar el historial. 
-                    # Usamos --verbose para listar cada hallazgo individualmente.
-                    ./gitleaks detect --source="." --no-git --verbose \
+                    echo "⚙️ Ejecutando Gitleaks (Modo Historial Completo)..."
+                    # Al NO usar --no-git, escanea toda la historia
+                    ./gitleaks detect --source="." \
                         --report-path="${REPORT_DIR}/security/gitleaks-raw.json" \
                         --report-format=json || true
 
-                    echo "🧹 Filtrando falsos positivos de herramientas DevSecOps..."
+                    echo "🧹 Filtrando herramientas DevSecOps..."
                     if [ -s "${REPORT_DIR}/security/gitleaks-raw.json" ]; then
                         ./jq 'map(select((.File | startswith("devsecops") | not) and (.File != "Jenkinsfile")))' \
                         "${REPORT_DIR}/security/gitleaks-raw.json" > "${REPORT_DIR}/security/gitleaks-report.json"
@@ -331,6 +329,100 @@ pipeline {
                             unstable("🚨 OWASP Quality Gate: Se encontraron ${vulnsAboveThreshold} vulnerabilidades con riesgo CVSS >= 4.0 (Medias, Altas o Críticas).")
                         } else {
                             echo "✅ OWASP Quality Gate Aprobado."
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- 4.5 ANÁLISIS UNIVERSAL CON TRIVY (SCA & OS) ---
+        stage('🚀 Trivy Security Scan') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        echo "🚀 Iniciando Trivy SCA Universal..."
+                        
+                        # 1. Creamos un volumen para la base de datos de Trivy (igual que en OWASP)
+                        # Esto acelera drásticamente los escaneos futuros
+                        docker volume create trivy_db_data || true
+                        
+                        # 2. Creamos el contenedor aislado con la imagen oficial
+                        CONTAINER_ID=$(docker create \
+                            --name "trivy_check_${BUILD_NUMBER}" \
+                            -v trivy_db_data:/root/.cache/trivy \
+                            aquasec/trivy:latest \
+                            fs /tmp/src \
+                            --scanners vuln \
+                            --skip-dirs "/tmp/src/devsecops" \
+                            --skip-files "/tmp/src/Jenkinsfile" \
+                            --format json \
+                            --output /tmp/trivy-report.json)
+
+                        # 3. Copiamos el código fuente, ejecutamos y extraemos el reporte
+                        docker cp . $CONTAINER_ID:/tmp/src
+                        docker start -a $CONTAINER_ID || true
+                        
+                        mkdir -p ./${REPORT_DIR}/security
+                        docker cp $CONTAINER_ID:/tmp/trivy-report.json ./${REPORT_DIR}/security/ || true
+                        
+                        docker rm -v $CONTAINER_ID
+                    '''
+                }
+            }
+        }
+
+        stage('📋 Trivy Quality gate check') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    script {
+                        def jsonPath = "${REPORT_DIR}/security/trivy-report.json"
+                        
+                        // 1. Extracción de métricas con jq adaptado a la estructura de Trivy
+                        def metrics = sh(script: """
+                            if [ -s ${jsonPath} ]; then
+                                ./jq -r '
+                                    if .Results then 
+                                        [.Results[] | .Vulnerabilities[]?] | 
+                                        {
+                                            CRITICAL: (map(select(.Severity == "CRITICAL")) | length),
+                                            HIGH: (map(select(.Severity == "HIGH")) | length),
+                                            MEDIUM: (map(select(.Severity == "MEDIUM")) | length),
+                                            LOW: (map(select(.Severity == "LOW" or .Severity == "UNKNOWN")) | length)
+                                        } | "\\(.CRITICAL) \\(.HIGH) \\(.MEDIUM) \\(.LOW)"
+                                    else 
+                                        "0 0 0 0" 
+                                    end' ${jsonPath}
+                            else
+                                echo "0 0 0 0"
+                            fi
+                        """, returnStdout: true).trim()
+
+                        // 2. Asignación de variables
+                        def values = metrics.split(" ")
+                        def critVulns = values[0].toInteger()
+                        def highVulns = values[1].toInteger()
+                        def medVulns  = values[2].toInteger()
+                        def lowVulns  = values[3].toInteger()
+                        def totalVulns = critVulns + highVulns + medVulns + lowVulns
+
+                        // 3. Print limpio en consola
+                        echo """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+         🛡️ RESUMEN DE SEGURIDAD TRIVY
+        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+         🔴 CRÍTICAS : ${critVulns}
+         🟠 ALTAS    : ${highVulns}
+         🟡 MEDIAS   : ${medVulns}
+         🟢 BAJAS    : ${lowVulns}
+         ---------------------------------------
+         📋 TOTAL    : ${totalVulns}
+        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
+
+                        // 4. Regla del Quality Gate (Falla si hay Medias, Altas o Críticas)
+                        def vulnsAboveThreshold = critVulns + highVulns + medVulns
+                        if (vulnsAboveThreshold > 0) {
+                            unstable("🚨 Trivy Quality Gate: Se encontraron ${vulnsAboveThreshold} vulnerabilidades con riesgo Medio, Alto o Crítico.")
+                        } else {
+                            echo "✅ Trivy Quality Gate Aprobado."
                         }
                     }
                 }
