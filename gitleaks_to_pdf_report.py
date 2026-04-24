@@ -296,15 +296,20 @@ class GitleaksReportGenerator:
         elements.append(Paragraph(title, self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
-        for idx, secret in enumerate(self.secrets[:50], 1):
+        for idx, secret in enumerate(self.secrets, 1):
             if idx > 1:
                 elements.append(Spacer(1, 0.25*inch))
             
             rule = html.escape(str(secret.get('Description', 'Regla Desconocida')))
             file_path = html.escape(str(secret.get('File', 'Archivo desconocido')))
             line = str(secret.get('StartLine', 'N/A'))
-            author = html.escape(str(secret.get('Author', 'Desconocido')))
-            commit = html.escape(str(secret.get('Commit', 'N/A'))[:8])
+            
+            # Corrección para el modo --no-git (strings vacíos)
+            raw_author = secret.get('Author', '').strip()
+            author = html.escape(raw_author) if raw_author else 'No disponible (--no-git)'
+            
+            raw_commit = secret.get('Commit', '').strip()
+            commit = html.escape(raw_commit[:8]) if raw_commit else 'N/A'
             
             # Título del hallazgo
             elements.append(Paragraph(f"<b>{idx}. {rule}</b>", self.styles['Heading3']))
@@ -326,13 +331,7 @@ class GitleaksReportGenerator:
             
             elements.append(Paragraph("<b>Fragmento Expuesto Detectado:</b>", self.styles['Normal']))
             elements.append(Preformatted(wrapped_match, self.styles['SecretBox']))
-        
-        # Paginación final si hay demasiados secretos
-        if self.stats['total'] > 50:
-            elements.append(Spacer(1, 0.3*inch))
-            remaining = self.stats['total'] - 50
-            elements.append(Paragraph(f"<i>... El reporte ha sido truncado por longitud. Existen {remaining} secretos adicionales detallados en el artefacto JSON puro.</i>", self.styles['Normal']))
-        
+             
         return elements
 
     def generate_pdf(self):
