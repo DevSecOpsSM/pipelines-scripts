@@ -139,7 +139,7 @@ class GitleaksReportGenerator:
         canvas.restoreState()
 
     def load_json_report(self):
-        """Carga y validación exhaustiva del JSON generado por Gitleaks"""
+        """Carga el JSON y clasifica los secretos en Activos o Históricos (Ghost Leaks)"""
         try:
             with open(self.json_report_path, 'r', encoding='utf-8') as f:
                 data = f.read()
@@ -147,18 +147,46 @@ class GitleaksReportGenerator:
                     self.secrets = []
                 else:
                     self.secrets = json.loads(data)
-            # CORRECCIÓN: F-string válido (contiene variable)
-            print(f"✓ Reporte Gitleaks cargado: {len(self.secrets)} secretos encontrados en total.")
+            
+            # --- NUEVA LÓGICA: DETECCIÓN DE GHOST LEAKS ---
+            # Sube un nivel desde la carpeta de scripts para llegar a la raíz del repositorio
+            workspace_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+            
+            self.active_count = 0
+            self.ghost_count = 0
+            
+            for secret in self.secrets:
+                file_path = secret.get('File', '')
+                match_str = secret.get('Match', '')
+                target_file = os.path.join(workspace_root, file_path)
+                
+                is_ghost = True
+                # Si el archivo existe actualmente, lo leemos
+                if os.path.exists(target_file):
+                    try:
+                        with open(target_file, 'r', encoding='utf-8', errors='ignore') as current_file:
+                            # Si el secreto sigue escrito dentro del archivo actual, NO es fantasma
+                            if match_str in current_file.read():
+                                is_ghost = False
+                    except Exception:
+                        pass # Si no se puede leer, lo asumimos como ghost por seguridad
+                
+                secret['IsGhost'] = is_ghost
+                if is_ghost:
+                    self.ghost_count += 1
+                else:
+                    self.active_count += 1
+                    
+            # Esto imprimirá la división en los logs del pipeline de Jenkins
+            print(f"✓ Reporte Gitleaks cargado: {len(self.secrets)} secretos en total ({self.active_count} Activos, {self.ghost_count} Históricos/Ghost)")
+            
         except FileNotFoundError:
-            # CORRECCIÓN: F-string válido
             print(f"✗ Error crítico: Archivo {self.json_report_path} no encontrado.")
             sys.exit(1)
         except json.JSONDecodeError:
-            # CORRECCIÓN 1: Se eliminó la 'f' porque no hay variables dentro
             print("✗ Error crítico: El archivo JSON de Gitleaks está corrupto o mal formado.")
             sys.exit(1)
         except Exception as e:
-            # CORRECCIÓN: F-string válido
             print(f"✗ Error inesperado al leer JSON: {str(e)}")
             sys.exit(1)
 
@@ -310,6 +338,15 @@ class GitleaksReportGenerator:
             
             raw_commit = secret.get('Commit', '').strip()
             commit = html.escape(raw_commit[:8]) if raw_commit else 'N/A'
+            
+            is_ghost = secret.get('IsGhost', False)
+            if is_ghost:
+                ghost_badge = "<font color='#f39c12'><i>[Histórico / Ghost Leak]</i></font>"
+            else:
+                ghost_badge = "<font color='#c0392b'><b>[Activo en Código]</b></font>"
+            
+            # Título del hallazgo con la etiqueta añadida
+            elements.append(Paragraph(f"<b>{idx}. {rule}</b> {ghost_badge}", self.styles['Heading3']))
             
             # Título del hallazgo
             elements.append(Paragraph(f"<b>{idx}. {rule}</b>", self.styles['Heading3']))

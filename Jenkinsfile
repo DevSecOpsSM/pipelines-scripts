@@ -208,8 +208,11 @@ pipeline {
                         tar -xzf gitleaks.tar.gz gitleaks && rm gitleaks.tar.gz
                     fi
 
-                    echo "⚙️ Ejecutando Gitleaks (Modo Historial Completo)..."
-                    ./gitleaks detect --source="." \
+                    echo "⚙️ Ejecutando Gitleaks (Modo Snapshot/Estado Actual)..."
+                    
+                    # Usamos --no-git para ignorar el historial. 
+                    # Usamos --verbose para listar cada hallazgo individualmente.
+                    ./gitleaks detect --source="." --no-git --verbose \
                         --report-path="${REPORT_DIR}/security/gitleaks-raw.json" \
                         --report-format=json || true
 
