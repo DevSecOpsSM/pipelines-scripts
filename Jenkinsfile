@@ -1,6 +1,9 @@
 pipeline {
     agent any
-
+    
+    triggers {
+        githubPush()
+    }
     parameters {
         string(name: 'REPO_URL', defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git', description: 'URL de tu repositorio')
         string(name: 'GIT_CREDENTIALS', defaultValue: 'github-token', description: 'ID de la credencial en Jenkins')
@@ -428,6 +431,80 @@ pipeline {
                 }
             }
         }
+        
+        // --- SEGURIDAD DE INFRAESTRUCTURA AVANZADA (CHECKOV) ---
+        stage('⚙️️ Checkov IaC Scan') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                    echo "⚙️ Ejecutando Checkov en contenedor totalmente aislado..."
+                    
+                    # Creamos el contenedor con la imagen oficial de Bridgecrew
+                    CONTAINER_ID=$(docker create -w /workspace bridgecrew/checkov:latest \
+                        --directory /workspace/src \
+                        --skip-path /workspace/src/devsecops \
+                        --skip-path /workspace/src/Jenkinsfile \
+                        --output json)
+                    
+                    docker cp . $CONTAINER_ID:/workspace/src
+                    
+                    # Checkov imprime el JSON en la consola, lo redirigimos a un archivo temporal
+                    docker start -a $CONTAINER_ID > checkov-raw.json || true
+                    
+                    mkdir -p ./${REPORT_DIR}/security
+                    
+                    # Filtramos la salida cruda para asegurar que guardamos un JSON válido
+                    # (Docker a veces imprime avisos antes del JSON, esto limpia el archivo)
+                    sed -n '/^[{\\[]/,$p' checkov-raw.json > ./${REPORT_DIR}/security/checkov-report.json || true
+                    
+                    docker rm -v $CONTAINER_ID
+                    '''
+                }
+            }
+        }
+
+        stage('💡️ Checkov Quality gate check') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    script {
+                        def jsonPath = "${REPORT_DIR}/security/checkov-report.json"
+                        
+                        // Checkov puede devolver un Objeto (si analiza 1 framework) o un Array (si analiza varios como Terraform + Docker)
+                        // Este script de jq es dinámico para sumar los fallos sin importar la estructura
+                        def metrics = sh(script: """
+                            if [ -s ${jsonPath} ]; then
+                                ./jq -r '
+                                    if type=="array" then 
+                                        [.[].summary.failed] | add 
+                                    elif type=="object" and .summary then 
+                                        .summary.failed 
+                                    else 
+                                        0 
+                                    end' ${jsonPath}
+                            else
+                                echo "0"
+                            fi
+                        """, returnStdout: true).trim()
+
+                        def failedChecks = (metrics == "null" || metrics == "") ? 0 : metrics.toInteger()
+
+                        echo """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+         📊 RESUMEN DE HALLAZGOS CHECKOV (IaC)
+        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+         ❌ Controles Fallidos : ${failedChecks}
+         ---------------------------------------
+         💡 Archivo generado   : checkov-report.json
+        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
+
+                        if (failedChecks > 0) {
+                            unstable("🚨 Checkov Quality Gate: Se encontraron ${failedChecks} configuraciones inseguras de infraestructura.")
+                        } else {
+                            echo "✅ Checkov Quality Gate Aprobado."
+                        }
+                    }
+                }
+            }
+        }
 
         // --- SONARQUBE SCAN UNIVERSAL ---
         stage('🎯 SonarQube Scan') {
@@ -492,7 +569,6 @@ pipeline {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     
-                    // 1. Clonamos el repositorio de scripts en una subcarpeta llamada 'devsecops_tools'
                     dir('devsecops_tools') {
                         script {
                             echo "📥 Descargando repositorio central de scripts DevSecOps..."
@@ -500,7 +576,6 @@ pipeline {
                         }
                     }
 
-                    // 2. Ejecutamos los scripts desde esa subcarpeta
                     sh '''
                         echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
                         echo " ORQUESTANDO REPORTES PDF (HERRAMIENTAS CENTRALIZADAS)"
@@ -508,17 +583,25 @@ pipeline {
                         
                         python3 -m pip install reportlab Pillow --quiet --break-system-packages
                         
-                        # Damos permisos a los scripts recién descargados
+                        # Damos permisos a todos los scripts recién descargados
                         chmod +x devsecops_tools/*.py
                         
-                        # Entramos a la carpeta de herramientas
                         cd devsecops_tools/
-                        
                         REPO_NAME=$(basename -s .git ${REPO_URL})
                         
-                        # Ejecutamos el script. Nota que le pasamos "../${REPORT_DIR}" 
-                        # porque los reportes JSON están en la carpeta raíz de la app (un nivel arriba)
-                        python3 batch_generate_reports.py "../${REPORT_DIR}" "${SONAR_HOST_URL_LOCAL}" "${SONAR_TOKEN}" "${REPO_NAME}"
+                        # 1. Ejecutamos el orquestador actual (para Trivy, KICS, OWASP, Sonar, Gitleaks)
+                        python3 batch_generate_reports.py "../${REPORT_DIR}" "${SONAR_HOST_URL_LOCAL}" "${SONAR_TOKEN}" "${REPO_NAME}" || true
+                        
+                        # 2. 🚀 NUEVO: Ejecutamos el generador de PDF de Checkov
+                        echo "📄 Generando PDF de Checkov..."
+                        if [ -s "../${REPORT_DIR}/security/checkov-report.json" ]; then
+                            python3 checkov_to_pdf_report.py \
+                                "../${REPORT_DIR}/security/checkov-report.json" \
+                                "../${REPORT_DIR}/security/Checkov_Analisis_IaC.pdf" \
+                                "Logo_Simon_Ultimo.png" || true
+                        else
+                            echo "⊘ Checkov: JSON no encontrado o vacío, omitiendo PDF."
+                        fi
                         
                         cd ../
                     '''
