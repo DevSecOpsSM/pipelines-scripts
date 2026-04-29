@@ -172,7 +172,25 @@ class OWASPReportGenerator:
         elements.append(Paragraph("RESUMEN EJECUTIVO", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
+        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
+        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
+        has_risk = (
+            self.stats['critical'] > 0 or 
+            self.stats['high'] > 0 or 
+            self.stats['medium'] > 0 or 
+            self.stats['low'] > 0
+        )
+        
+        if not has_risk:
+            status_html = "<font color='#27ae60'><b>APROBADO (DEPENDENCIAS SEGURAS)</b></font>"
+            status_desc = "El escaneo de dependencias (SCA) concluyó con éxito. No se detectaron librerías de terceros con vulnerabilidades conocidas (CVEs) de ningún nivel, asegurando la integridad de la cadena de suministro."
+        else:
+            status_html = "<font color='#c0392b'><b>FALLIDO (VULNERABILIDADES DETECTADAS)</b></font>"
+            status_desc = "Se han detectado dependencias con vulnerabilidades (CVEs) documentadas. Es crítico revisar y actualizar estas librerías a versiones parchadas, ya que introducen riesgos a la aplicación."
+
         summary_text = f"""
+        <b>Estado del Análisis:</b> {status_html}<br/>
+        {status_desc}<br/><br/>
         <b>Total de Dependencias Escaneadas:</b> {self.stats['total_dependencies']}<br/>
         <b>Dependencias Vulnerables:</b> {self.stats['vulnerable_dependencies']}<br/>
         <b>Total de Vulnerabilidades Encontradas:</b> {self.stats['total_vulnerabilities']}<br/>
@@ -183,19 +201,8 @@ class OWASPReportGenerator:
         • <font color='#f39c12'><b>Medias (≥4.0):</b></font> {self.stats['medium']} vulnerabilidades<br/>
         • <font color='#f1c40f'><b>Bajas (&lt;4.0):</b></font> {self.stats['low']} vulnerabilidades<br/>
         """
+        # ---------------------------------------
         elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
-        elements.append(Spacer(1, 0.3*inch))
-        
-        elements.append(Paragraph("RECOMENDACIONES INICIALES", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.1*inch))
-        
-        recommendations = f"""
-        <b>1. Auditoría de Dependencias Críticas:</b> Se han identificado {self.stats['critical']} vulnerabilidades críticas. 
-        Estas requieren actualización inmediata de librerías o parches de seguridad.<br/>
-        <b>2. Plan de Actualización:</b> Establecer un calendario de actualización priorizando por severidad CVSS.<br/>
-        <b>3. Monitoreo Continuo:</b> Mantener escaneos automáticos (SCA) para detectar nuevas fallas en librerías en uso.
-        """
-        elements.append(Paragraph(recommendations, self.styles['BodyJustified']))
         
         return elements
 

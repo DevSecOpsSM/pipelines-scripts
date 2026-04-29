@@ -190,7 +190,25 @@ class CheckovReportGenerator:
         
         fw_str = ", ".join(self.stats['frameworks']) if self.stats['frameworks'] else "N/A"
         
+        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
+        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
+        has_risk = (
+            self.stats['critical'] > 0 or 
+            self.stats['high'] > 0 or 
+            self.stats['medium'] > 0 or 
+            self.stats['low'] > 0
+        )
+        
+        if not has_risk:
+            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS)</b></font>"
+            status_desc = "El análisis de Infraestructura como Código (IaC) ha concluido exitosamente. No se detectaron configuraciones inseguras de ningún nivel, cumpliendo con los estándares de seguridad más estrictos definidos para el despliegue."
+        else:
+            status_html = "<font color='#c0392b'><b>FALLIDO (RIESGOS DETECTADOS)</b></font>"
+            status_desc = "El análisis ha detectado configuraciones inseguras. Es obligatorio revisar y corregir estos hallazgos para evitar la exposición de recursos, brechas de datos o incumplimiento normativo antes de desplegar la infraestructura."
+
         summary_text = f"""
+        <b>Estado del Análisis:</b> {status_html}<br/>
+        {status_desc}<br/><br/>
         <b>Frameworks Analizados (IaC):</b> {fw_str}<br/>
         <b>Total de Evaluaciones (Controles):</b> {self.stats['total_checks']}<br/>
         <b>Controles Aprobados:</b> <font color='#27ae60'>{self.stats['total_passed']}</font><br/>
@@ -202,19 +220,8 @@ class CheckovReportGenerator:
         • <font color='#f39c12'><b>Medias:</b></font> {self.stats['medium']} hallazgos<br/>
         • <font color='#f1c40f'><b>Bajas:</b></font> {self.stats['low']} hallazgos<br/>
         """
+        # ---------------------------------------
         elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
-        elements.append(Spacer(1, 0.3*inch))
-        
-        elements.append(Paragraph("RECOMENDACIONES INICIALES", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.1*inch))
-        
-        recommendations = f"""
-        <b>1. Remediación Prioritaria:</b> Solucionar de inmediato los {self.stats['critical']} hallazgos críticos de infraestructura, 
-        ya que pueden representar exposición pública de recursos o falta de cifrado severa.<br/>
-        <b>2. Revisión de Políticas:</b> Evaluar los enlaces de guías de Bridgecrew/Checkov adjuntos en cada hallazgo para entender el impacto en la arquitectura.<br/>
-        <b>3. Hardening:</b> Asegurar que los contenedores (Dockerfiles) no ejecuten usuarios <i>root</i> y los recursos Cloud apliquen el principio de mínimo privilegio.
-        """
-        elements.append(Paragraph(recommendations, self.styles['BodyJustified']))
         
         return elements
 

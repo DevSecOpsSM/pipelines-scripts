@@ -217,7 +217,7 @@ class GitleaksReportGenerator:
         if self.stats['total'] == 0:
             # CORRECCIÓN 2: Se eliminó la 'f' porque no hay variables en este string HTML
             summary_text = """
-            <b>Estado del Análisis:</b> <font color='#27ae60'><b>SIN HALLAZGOS (APROBADO)</b></font><br/><br/>
+            <b>Estado del Análisis:</b> <font color='#27ae60'><b>APROBADO</b></font><br/><br/>
             El escaneo de seguridad en busca de secretos expuestos ha concluido exitosamente. 
             No se han detectado credenciales, tokens, llaves privadas ni contraseñas hardcodeadas en el código fuente. 
             El proyecto cumple estrictamente con las políticas de cero secretos en el repositorio.
@@ -227,7 +227,7 @@ class GitleaksReportGenerator:
 
         # Este f-string está BIEN porque contiene {self.stats['total']} y {self.stats['files_affected']}
         summary_text = f"""
-        <b>Estado del Análisis:</b> <font color='#c0392b'><b>FALLIDO (RIESGO CRÍTICO)</b></font><br/>
+        <b>Estado del Análisis:</b> <font color='#c0392b'><b>FALLIDO</b></font><br/>
         <b>Total de Secretos Expuestos:</b> {self.stats['total']}<br/>
         <b>Archivos Comprometidos:</b> {self.stats['files_affected']}<br/><br/>
         La exposición de secretos en el control de versiones es una de las vulnerabilidades más críticas. 

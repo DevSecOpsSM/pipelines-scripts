@@ -184,7 +184,25 @@ class TrivyReportGenerator:
         elements.append(Paragraph("RESUMEN EJECUTIVO", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
+        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
+        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
+        has_risk = (
+            self.stats['critical'] > 0 or 
+            self.stats['high'] > 0 or 
+            self.stats['medium'] > 0 or 
+            self.stats['low'] > 0
+        )
+        
+        if not has_risk:
+            status_html = "<font color='#27ae60'><b>APROBADO (SCA CLEAN)</b></font>"
+            status_desc = "El análisis universal de Trivy no detectó vulnerabilidades de ningún nivel en el código, contenedores o librerías. Los artefactos evaluados son 100% seguros para su paso a producción."
+        else:
+            status_html = "<font color='#c0392b'><b>FALLIDO (VULNERABILIDADES EN COMPONENTES)</b></font>"
+            status_desc = "El motor de Trivy ha interceptado librerías o dependencias con vulnerabilidades conocidas. El proyecto no cumple el Quality Gate y requiere remediación según el detalle del reporte."
+
         summary_text = f"""
+        <b>Estado del Análisis:</b> {status_html}<br/>
+        {status_desc}<br/><br/>
         <b>Total de Archivos de Dependencias Analizados:</b> {self.stats['total_targets']}<br/>
         <b>Archivos con Vulnerabilidades:</b> {self.stats['vulnerable_targets']}<br/>
         <b>Total de Vulnerabilidades Encontradas:</b> {self.stats['total_vulnerabilities']}<br/>
@@ -195,19 +213,8 @@ class TrivyReportGenerator:
         • <font color='#f39c12'><b>Medias:</b></font> {self.stats['medium']} vulnerabilidades<br/>
         • <font color='#f1c40f'><b>Bajas/Info:</b></font> {self.stats['low']} vulnerabilidades<br/>
         """
+        # ---------------------------------------
         elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
-        elements.append(Spacer(1, 0.3*inch))
-        
-        elements.append(Paragraph("RECOMENDACIONES INICIALES", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.1*inch))
-        
-        recommendations = f"""
-        <b>1. Auditoría de Dependencias Críticas:</b> Se han identificado {self.stats['critical']} vulnerabilidades críticas. 
-        Trivy sugiere actualizar estas librerías a sus versiones parchadas listadas en el desglose.<br/>
-        <b>2. Plan de Actualización:</b> Establecer un calendario de actualización priorizando por nivel de riesgo.<br/>
-        <b>3. Monitoreo Continuo:</b> Mantener escaneos automáticos (SCA) para detectar nuevas fallas en librerías en uso.
-        """
-        elements.append(Paragraph(recommendations, self.styles['BodyJustified']))
         
         return elements
 

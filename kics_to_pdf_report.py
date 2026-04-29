@@ -167,7 +167,26 @@ class KICSReportGenerator:
         elements.append(Paragraph("RESUMEN EJECUTIVO", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
+        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
+        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
+        has_risk = (
+            self.stats['critical'] > 0 or 
+            self.stats['high'] > 0 or 
+            self.stats['medium'] > 0 or 
+            self.stats['low'] > 0 or 
+            self.stats['info'] > 0
+        )
+        
+        if not has_risk:
+            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS)</b></font>"
+            status_desc = "La validación de configuraciones (KICS) se ejecutó sin detectar fallos ni avisos de ningún tipo. Los archivos de infraestructura cumplen estrictamente con las mejores prácticas de seguridad en la nube."
+        else:
+            status_html = "<font color='#c0392b'><b>FALLIDO (CONFIGURACIÓN INSEGURA)</b></font>"
+            status_desc = "Se han identificado brechas o avisos de configuración. Desplegar bajo estas condiciones expone el entorno a configuraciones por defecto inseguras o falta de controles de acceso. Se requiere validación."
+
         summary_text = f"""
+        <b>Estado del Análisis:</b> {status_html}<br/>
+        {status_desc}<br/><br/>
         <b>Proyecto:</b> Análisis de Configuración con KICS<br/>
         <b>Total de Hallazgos:</b> {self.stats['total']}<br/>
         <b>Plataformas Analizadas:</b> {', '.join(self.stats['by_platform'].keys())}<br/>
@@ -179,18 +198,8 @@ class KICSReportGenerator:
         • <font color='#f1c40f'><b>Bajas:</b></font> {self.stats['low']} hallazgos<br/>
         • <font color='#3498db'><b>Informativas:</b></font> {self.stats['info']} hallazgos<br/>
         """
+        # ---------------------------------------
         elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
-        
-        elements.append(Spacer(1, 0.3*inch))
-        elements.append(Paragraph("RECOMENDACIONES INICIALES", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.1*inch))
-        
-        recommendations = f"""
-        <b>1. Prioridad Inmediata:</b> {self.stats['critical']} hallazgos críticos requieren atención urgente.<br/>
-        <b>2. Plan de Remediación:</b> Implementar un plan de corrección estructurado, priorizando por severidad.<br/>
-        <b>3. Mejora Continua:</b> Integrar escaneos de KICS en el pipeline de CI/CD para detectar problemas tempranamente.
-        """
-        elements.append(Paragraph(recommendations, self.styles['BodyJustified']))
         
         return elements
 

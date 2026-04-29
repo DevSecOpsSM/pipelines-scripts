@@ -207,12 +207,15 @@ class SonarQubeReportGenerator:
         status = self.metrics.get('alert_status', 'UNKNOWN')
         status_color = '#27ae60' if status == 'OK' else '#c0392b'
         
+        # 🌟 NUEVO: Traducimos el estado crudo de Sonar a lenguaje corporativo
+        display_status = "APROBADO" if status == 'OK' else "FALLIDO"
+        
         debt_mins = int(self.metrics.get('sqale_index', 0))
         debt_str = f"{debt_mins // 60}h {debt_mins % 60}min" if debt_mins > 0 else "0min"
 
         summary_text = f"""
         <b>Proyecto Analizado:</b> {self.project_key}<br/>
-        <b>Estado del Quality Gate:</b> <font color='{status_color}'><b>{status}</b></font><br/>
+        <b>Estado del Quality Gate:</b> <font color='{status_color}'><b>{display_status}</b></font><br/>
         <b>Deuda Técnica Estimada:</b> {debt_str}<br/>
         <br/>
         <b>Métricas de Salud del Código:</b><br/>
