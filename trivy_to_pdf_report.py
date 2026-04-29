@@ -126,7 +126,7 @@ class TrivyReportGenerator:
                 self.data = json.load(f)
             # Trivy guarda todo dentro de la llave 'Results'
             self.results = self.data.get('Results', [])
-            print(f"✓ Reporte Trivy cargado exitosamente.")
+            print("✓ Reporte Trivy cargado exitosamente.")
         except Exception as e:
             print(f"✗ Error al cargar JSON Trivy: {str(e)}")
             sys.exit(1)
