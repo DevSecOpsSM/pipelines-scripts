@@ -194,10 +194,10 @@ class TrivyReportGenerator:
         )
         
         if not has_risk:
-            status_html = "<font color='#27ae60'><b>APROBADO (SCA CLEAN)</b></font>"
+            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS DETECTADOS)</b></font>"
             status_desc = "El análisis universal de Trivy no detectó vulnerabilidades de ningún nivel en el código, contenedores o librerías. Los artefactos evaluados son 100% seguros para su paso a producción."
         else:
-            status_html = "<font color='#c0392b'><b>FALLIDO (VULNERABILIDADES EN COMPONENTES)</b></font>"
+            status_html = "<font color='#c0392b'><b>FALLIDO (RIESGOS DETECTADOS)</b></font>"
             status_desc = "El motor de Trivy ha interceptado librerías o dependencias con vulnerabilidades conocidas. El proyecto no cumple el Quality Gate y requiere remediación según el detalle del reporte."
 
         summary_text = f"""

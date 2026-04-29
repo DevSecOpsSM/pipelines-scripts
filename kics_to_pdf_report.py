@@ -178,10 +178,10 @@ class KICSReportGenerator:
         )
         
         if not has_risk:
-            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS)</b></font>"
+            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS DETECTADOS)</b></font>"
             status_desc = "La validación de configuraciones (KICS) se ejecutó sin detectar fallos ni avisos de ningún tipo. Los archivos de infraestructura cumplen estrictamente con las mejores prácticas de seguridad en la nube."
         else:
-            status_html = "<font color='#c0392b'><b>FALLIDO (CONFIGURACIÓN INSEGURA)</b></font>"
+            status_html = "<font color='#c0392b'><b>FALLIDO (RIESGOS DETECTADOS)</b></font>"
             status_desc = "Se han identificado brechas o avisos de configuración. Desplegar bajo estas condiciones expone el entorno a configuraciones por defecto inseguras o falta de controles de acceso. Se requiere validación."
 
         summary_text = f"""

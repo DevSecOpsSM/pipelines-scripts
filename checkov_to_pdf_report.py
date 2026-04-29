@@ -200,7 +200,7 @@ class CheckovReportGenerator:
         )
         
         if not has_risk:
-            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS)</b></font>"
+            status_html = "<font color='#27ae60'><b>APROBADO (SIN RIESGOS ENCONTRADOS)</b></font>"
             status_desc = "El análisis de Infraestructura como Código (IaC) ha concluido exitosamente. No se detectaron configuraciones inseguras de ningún nivel, cumpliendo con los estándares de seguridad más estrictos definidos para el despliegue."
         else:
             status_html = "<font color='#c0392b'><b>FALLIDO (RIESGOS DETECTADOS)</b></font>"
