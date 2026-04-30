@@ -182,10 +182,10 @@ class OWASPReportGenerator:
         )
         
         if not has_risk:
-            status_html = "<font color='#27ae60'><b>APROBADO (DEPENDENCIAS SEGURAS)</b></font>"
+            status_html = "<font color='#27ae60'><b>APROBADO</b></font>"
             status_desc = "El escaneo de dependencias (SCA) concluyó con éxito. No se detectaron librerías de terceros con vulnerabilidades conocidas (CVEs) de ningún nivel, asegurando la integridad de la cadena de suministro."
         else:
-            status_html = "<font color='#c0392b'><b>FALLIDO (VULNERABILIDADES DETECTADAS)</b></font>"
+            status_html = "<font color='#c0392b'><b>FALLIDO</b></font>"
             status_desc = "Se han detectado dependencias con vulnerabilidades (CVEs) documentadas. Es crítico revisar y actualizar estas librerías a versiones parchadas, ya que introducen riesgos a la aplicación."
 
         summary_text = f"""
