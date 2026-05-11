@@ -20,7 +20,7 @@ from reportlab.platypus import (
 from reportlab.lib import colors
 
 class OWASPReportGenerator:
-    # 🌟 CONSTANTES PARA EVITAR DUPLICIDAD DE LITERALES EN SONARQUBE 🌟
+    
     SEV_CRITICA = "CRÍTICA"
     SEV_ALTA = "ALTA"
     SEV_MEDIA = "MEDIA"
@@ -156,7 +156,6 @@ class OWASPReportGenerator:
             'vuln_by_cvss': dict(sorted(vuln_by_cvss.items(), reverse=True))
         }
 
-    # 🌟 CORRECCIÓN 1: Especificar el tipo de excepción (ValueError, TypeError) 🌟
     def get_cvss_severity(self, cvss_score):
         try:
             score = float(cvss_score)
@@ -172,8 +171,6 @@ class OWASPReportGenerator:
         elements.append(Paragraph("RESUMEN EJECUTIVO", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
-        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
-        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
         has_risk = (
             self.stats['critical'] > 0 or 
             self.stats['high'] > 0 or 
@@ -201,7 +198,6 @@ class OWASPReportGenerator:
         • <font color='#f39c12'><b>Medias (≥4.0):</b></font> {self.stats['medium']} vulnerabilidades<br/>
         • <font color='#f1c40f'><b>Bajas (&lt;4.0):</b></font> {self.stats['low']} vulnerabilidades<br/>
         """
-        # ---------------------------------------
         elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
         
         return elements
@@ -213,7 +209,6 @@ class OWASPReportGenerator:
         elements.append(Spacer(1, 0.2*inch))
         
         severity_data = [['Severidad', 'Cantidad', 'Porcentaje']]
-        # 🌟 CORRECCIÓN 2: Uso de constantes de severidad en lugar de texto literal repetido 🌟
         for severity, key in [(self.SEV_CRITICA, 'critical'), (self.SEV_ALTA, 'high'), (self.SEV_MEDIA, 'medium'), (self.SEV_BAJA, 'low')]:
             count = self.stats[key]
             percentage = (count / self.stats['total_vulnerabilities'] * 100) if self.stats['total_vulnerabilities'] > 0 else 0
@@ -267,7 +262,6 @@ class OWASPReportGenerator:
         
         return elements
 
-    # 🌟 CORRECCIÓN 3: Refactorización (Helpers) para reducir Complejidad Cognitiva 🌟
     def _get_vuln_cvss(self, vuln):
         """Extrae el score CVSS de una vulnerabilidad."""
         if 'cvssv3' in vuln: return vuln['cvssv3'].get('baseScore', 0)
@@ -334,7 +328,6 @@ class OWASPReportGenerator:
         elements = []
         vulns_by_severity = self._extract_vulns_by_severity()
         
-        # Iterar usando las constantes
         for severity in [self.SEV_CRITICA, self.SEV_ALTA, self.SEV_MEDIA]:
             vulns = vulns_by_severity[severity]
             if vulns:

@@ -23,7 +23,6 @@ class KICSReportGenerator:
         self.json_report_path = json_report_path
         self.pdf_output_path = pdf_output_path
         
-        # Ruta absoluta para el logo
         script_dir = os.path.dirname(os.path.abspath(__file__))
         self.logo_path = os.path.join(script_dir, logo_filename)
         
@@ -53,7 +52,7 @@ class KICSReportGenerator:
             spaceAfter=12,
             spaceBefore=12,
             fontName='Helvetica-Bold',
-            borderColor=colors.HexColor('#00e5bd'), # Cyan de Simon
+            borderColor=colors.HexColor('#00e5bd'), 
             borderWidth=2,
             borderPadding=8,
             borderRadius=3
@@ -72,13 +71,11 @@ class KICSReportGenerator:
         canvas.saveState()
         width, height = letter
         
-        # 1. Dibujar el Logo
         if os.path.exists(self.logo_path):
             canvas.drawImage(self.logo_path, 40, height - 70, width=140, height=40, preserveAspectRatio=True, mask='auto')
         else:
             print(f"⚠️ ADVERTENCIA: No se encontró el logo en: {self.logo_path}")
             
-        # 2. Dibujar la tabla de clasificación a la derecha
         data = [
             ['Código:', self.test_type],
             ['Vigente desde:', datetime.now().strftime('%d/%m/%Y')],
@@ -99,12 +96,10 @@ class KICSReportGenerator:
         t.wrapOn(canvas, width, height)
         t.drawOn(canvas, width - 220, height - 65)
         
-        # 3. Línea divisoria decorativa
         canvas.setStrokeColor(colors.HexColor('#00e5bd'))
         canvas.setLineWidth(1.5)
         canvas.line(40, height - 80, width - 40, height - 80)
         
-        # 4. Pie de página
         canvas.setFont('Helvetica', 8)
         canvas.setFillColor(colors.gray)
         canvas.drawCentredString(width / 2.0, 30, f"Página {canvas.getPageNumber()}")
@@ -167,8 +162,7 @@ class KICSReportGenerator:
         elements.append(Paragraph("RESUMEN EJECUTIVO", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
-        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
-        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
+
         has_risk = (
             self.stats['critical'] > 0 or 
             self.stats['high'] > 0 or 
@@ -198,7 +192,6 @@ class KICSReportGenerator:
         • <font color='#f1c40f'><b>Bajas:</b></font> {self.stats['low']} hallazgos<br/>
         • <font color='#3498db'><b>Informativas:</b></font> {self.stats['info']} hallazgos<br/>
         """
-        # ---------------------------------------
         elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
         
         return elements
@@ -209,7 +202,6 @@ class KICSReportGenerator:
         elements.append(Paragraph("ESTADÍSTICAS DETALLADAS", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
-        # Tabla de severidades
         severity_data = [['Severidad', 'Cantidad', 'Porcentaje']]
         for severity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'INFO']:
             count = self.stats['by_severity'].get(severity, 0)
@@ -231,7 +223,6 @@ class KICSReportGenerator:
         elements.append(severity_table)
         elements.append(Spacer(1, 0.3*inch))
         
-        # Top categorías
         elements.append(Paragraph("PRINCIPALES CATEGORÍAS DE HALLAZGOS", self.styles['Heading3']))
         elements.append(Spacer(1, 0.1*inch))
         
@@ -303,7 +294,7 @@ class KICSReportGenerator:
             doc = SimpleDocTemplate(
                 self.pdf_output_path,
                 pagesize=letter,
-                topMargin=100,    # Espacio asegurado para el encabezado
+                topMargin=100,    
                 bottomMargin=50,
                 rightMargin=40,
                 leftMargin=40,

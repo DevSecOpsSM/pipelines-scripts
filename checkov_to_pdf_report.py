@@ -117,7 +117,6 @@ class CheckovReportGenerator:
             with open(self.json_report_path, 'r', encoding='utf-8') as f:
                 self.raw_data = json.load(f)
             
-            # Normalizar: Checkov puede devolver un dict (1 framework) o list (varios frameworks)
             if isinstance(self.raw_data, dict):
                 self.raw_data = [self.raw_data]
             elif not isinstance(self.raw_data, list):
@@ -130,11 +129,10 @@ class CheckovReportGenerator:
     def _extract_severity(self, check):
         """Extrae y normaliza la severidad de Checkov"""
         sev = check.get('severity')
-        # A veces viene como objeto {"value": "HIGH"} o como string "HIGH"
         if isinstance(sev, dict):
             sev = sev.get('value', 'MEDIUM')
         elif not isinstance(sev, str):
-            sev = 'MEDIUM' # Fallback si no hay severidad especificada
+            sev = 'MEDIUM'
             
         sev = sev.upper()
         if 'CRIT' in sev: return self.SEV_CRITICA
@@ -190,8 +188,7 @@ class CheckovReportGenerator:
         
         fw_str = ", ".join(self.stats['frameworks']) if self.stats['frameworks'] else "N/A"
         
-        # --- NUEVO BLOQUE DE ESTADO ESTRICTO ---
-        # Modifica estos números (0) según la tolerancia que decidan aceptar en el futuro
+ 
         has_risk = (
             self.stats['critical'] > 0 or 
             self.stats['high'] > 0 or 

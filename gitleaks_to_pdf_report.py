@@ -57,7 +57,7 @@ class GitleaksReportGenerator:
             spaceAfter=12,
             spaceBefore=12,
             fontName='Helvetica-Bold',
-            borderColor=colors.HexColor('#00e5bd'), # Cyan corporativo de Simon
+            borderColor=colors.HexColor('#00e5bd'), 
             borderWidth=2,
             borderPadding=8,
             borderRadius=3
@@ -72,7 +72,7 @@ class GitleaksReportGenerator:
             textColor=colors.HexColor('#2c3e50')
         ))
 
-        # Estilo específico para destacar la credencial expuesta sin romper la página
+
         self.styles.add(ParagraphStyle(
             name='SecretBox',
             parent=self.styles['Normal'],
@@ -84,7 +84,6 @@ class GitleaksReportGenerator:
             borderPadding=6
         ))
 
-        # Estilo para forzar saltos de línea dentro de las celdas de las tablas
         self.styles.add(ParagraphStyle(
             name='TableCellWrap',
             parent=self.styles['Normal'],
@@ -99,7 +98,6 @@ class GitleaksReportGenerator:
         canvas.saveState()
         width, height = letter
         
-        # 1. Logo institucional
         if os.path.exists(self.logo_path):
             canvas.drawImage(self.logo_path, 40, height - 70, width=140, height=40, preserveAspectRatio=True, mask='auto')
         else:
@@ -126,12 +124,10 @@ class GitleaksReportGenerator:
         t.wrapOn(canvas, width, height)
         t.drawOn(canvas, width - 220, height - 65)
         
-        # 3. Línea Cyan divisoria
         canvas.setStrokeColor(colors.HexColor('#00e5bd'))
         canvas.setLineWidth(1.5)
         canvas.line(40, height - 80, width - 40, height - 80)
         
-        # 4. Numeración de página
         canvas.setFont('Helvetica', 8)
         canvas.setFillColor(colors.gray)
         canvas.drawCentredString(width / 2.0, 30, f"Página {canvas.getPageNumber()}")
@@ -148,8 +144,6 @@ class GitleaksReportGenerator:
                 else:
                     self.secrets = json.loads(data)
             
-            # --- NUEVA LÓGICA: DETECCIÓN DE GHOST LEAKS ---
-            # Sube un nivel desde la carpeta de scripts para llegar a la raíz del repositorio
             workspace_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
             
             self.active_count = 0
@@ -161,15 +155,13 @@ class GitleaksReportGenerator:
                 target_file = os.path.join(workspace_root, file_path)
                 
                 is_ghost = True
-                # Si el archivo existe actualmente, lo leemos
                 if os.path.exists(target_file):
                     try:
                         with open(target_file, 'r', encoding='utf-8', errors='ignore') as current_file:
-                            # Si el secreto sigue escrito dentro del archivo actual, NO es fantasma
                             if match_str in current_file.read():
                                 is_ghost = False
                     except Exception:
-                        pass # Si no se puede leer, lo asumimos como ghost por seguridad
+                        pass 
                 
                 secret['IsGhost'] = is_ghost
                 if is_ghost:
@@ -177,7 +169,6 @@ class GitleaksReportGenerator:
                 else:
                     self.active_count += 1
                     
-            # Esto imprimirá la división en los logs del pipeline de Jenkins
             print(f"✓ Reporte Gitleaks cargado: {len(self.secrets)} secretos en total ({self.active_count} Activos, {self.ghost_count} Históricos/Ghost)")
             
         except FileNotFoundError:
@@ -215,7 +206,6 @@ class GitleaksReportGenerator:
         elements.append(Spacer(1, 0.2*inch))
         
         if self.stats['total'] == 0:
-            # CORRECCIÓN 2: Se eliminó la 'f' porque no hay variables en este string HTML
             summary_text = """
             <b>Estado del Análisis:</b> <font color='#27ae60'><b>APROBADO</b></font><br/><br/>
             El escaneo de seguridad en busca de secretos expuestos ha concluido exitosamente. 
@@ -225,7 +215,6 @@ class GitleaksReportGenerator:
             elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
             return elements
 
-        # Este f-string está BIEN porque contiene {self.stats['total']} y {self.stats['files_affected']}
         summary_text = f"""
         <b>Estado del Análisis:</b> <font color='#c0392b'><b>FALLIDO</b></font><br/>
         <b>Total de Secretos Expuestos:</b> {self.stats['total']}<br/>
@@ -240,7 +229,6 @@ class GitleaksReportGenerator:
         elements.append(Paragraph("PLAN DE REMEDIACIÓN INMEDIATA", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.1*inch))
         
-        # CORRECCIÓN 3: Se eliminó la 'f' de las recomendaciones porque es texto estático
         recommendations = """
         <b>1. Revocación Obligatoria:</b> Considerar todas las credenciales listadas en este reporte como comprometidas. Deben ser revocadas en su origen (AWS, bases de datos, APIs de terceros) de manera inmediata.<br/>
         <b>2. Limpieza de Historial:</b> Eliminar el secreto del commit actual no es suficiente. Se debe utilizar <code>git filter-repo</code> para purgar la credencial de todo el historial de Git.<br/>
@@ -260,20 +248,18 @@ class GitleaksReportGenerator:
         elements.append(Paragraph("ESTADÍSTICAS DETALLADAS", self.styles['CustomHeading2']))
         elements.append(Spacer(1, 0.2*inch))
         
-        # 1. Tabla de Tipos de Secretos
         elements.append(Paragraph("TIPOS DE SECRETOS DETECTADOS", self.styles['Heading3']))
         elements.append(Spacer(1, 0.1*inch))
         
         rule_data = [['Tipo de Secreto / Regla', 'Cantidad', 'Impacto (%)']]
         for rule, count in list(self.stats['by_rule'].items())[:15]:
             percentage = (count / self.stats['total'] * 100) if self.stats['total'] > 0 else 0
-            # WrapText para evitar que la regla rompa la tabla
             p_rule = Paragraph(html.escape(rule), self.styles['TableCellWrap'])
             rule_data.append([p_rule, str(count), f'{percentage:.1f}%'])
         
         rule_table = Table(rule_data, colWidths=[4.0*inch, 1.0*inch, 1.0*inch])
         rule_table.setStyle(TableStyle([
-            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#c0392b')), # Rojo Alerta
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#c0392b')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
             ('ALIGN', (0, 1), (-1, -1), 'LEFT'),
             ('ALIGN', (1, 0), (-1, -1), 'CENTER'),
@@ -287,13 +273,11 @@ class GitleaksReportGenerator:
         elements.append(rule_table)
         elements.append(Spacer(1, 0.3*inch))
 
-        # 2. Tabla de Archivos Afectados
         elements.append(Paragraph("TOP ARCHIVOS COMPROMETIDOS", self.styles['Heading3']))
         elements.append(Spacer(1, 0.1*inch))
         
         file_data = [['Ruta del Archivo', 'Secretos']]
         for file_path, count in list(self.stats['by_file'].items())[:15]:
-            # WrapText para rutas de archivo muy largas
             p_file = Paragraph(html.escape(file_path), self.styles['TableCellWrap'])
             file_data.append([p_file, str(count)])
         
@@ -332,7 +316,6 @@ class GitleaksReportGenerator:
             file_path = html.escape(str(secret.get('File', 'Archivo desconocido')))
             line = str(secret.get('StartLine', 'N/A'))
             
-            # Corrección para el modo --no-git (strings vacíos)
             raw_author = secret.get('Author', '').strip()
             author = html.escape(raw_author) if raw_author else 'No disponible (--no-git)'
             
@@ -345,10 +328,8 @@ class GitleaksReportGenerator:
             else:
                 ghost_badge = "<font color='#c0392b'><b>[Activo en Código]</b></font>"
             
-            # Título del hallazgo con la etiqueta añadida
             elements.append(Paragraph(f"<b>{idx}. {rule}</b> {ghost_badge}", self.styles['Heading3']))
             
-            # Metadatos del hallazgo
             details = f"""
             <b>Archivo Afectado:</b> {file_path}<br/>
             <b>Línea:</b> {line} | <b>Commit:</b> {commit} | <b>Autor:</b> {author}<br/>
@@ -356,11 +337,8 @@ class GitleaksReportGenerator:
             elements.append(Paragraph(details, self.styles['BodyText']))
             elements.append(Spacer(1, 0.05*inch))
             
-            # MAGIA: Corrección del desbordamiento del secreto
             raw_match = str(secret.get('Match', 'No se pudo extraer el string'))
-            # 1. Limpiamos caracteres que rompen el HTML del PDF
             safe_match = raw_match.replace('<', '&lt;').replace('>', '&gt;')
-            # 2. Forzamos un salto de línea cada 80 caracteres (ancho seguro de página)
             wrapped_match = textwrap.fill(safe_match, width=80, break_long_words=True, break_on_hyphens=True)
             
             elements.append(Paragraph("<b>Fragmento Expuesto Detectado:</b>", self.styles['Normal']))
@@ -374,7 +352,6 @@ class GitleaksReportGenerator:
             self.load_json_report()
             self.calculate_statistics()
             
-            # Ajuste de márgenes para respetar el Header y el Footer
             doc = SimpleDocTemplate(
                 self.pdf_output_path,
                 pagesize=letter,
@@ -387,7 +364,6 @@ class GitleaksReportGenerator:
             
             elements = []
             
-            # Portada / Inicio
             elements.append(Spacer(1, 1*inch))
             elements.append(Paragraph("REPORTE DE DETECCIÓN DE SECRETOS", self.styles['CustomTitle']))
             elements.append(Paragraph("Análisis Estático con Gitleaks", self.styles['Heading2']))
@@ -402,12 +378,10 @@ class GitleaksReportGenerator:
             
             elements.append(PageBreak())
             
-            # Ensamblado de secciones
             elements.extend(self.create_executive_summary())
             elements.extend(self.create_statistics_section())
             elements.extend(self.create_findings_section())
             
-            # Build con el Header dinámico en cada hoja
             doc.build(elements, onFirstPage=self.draw_header, onLaterPages=self.draw_header)
             print(f"✓ PDF generado exitosamente y guardado en: {self.pdf_output_path}")
             

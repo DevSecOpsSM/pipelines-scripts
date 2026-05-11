@@ -27,11 +27,10 @@ class SonarQubeReportGenerator:
         self.project_key = project_key
         self.pdf_output_path = pdf_output_path
         
-        # Ruta absoluta para el logo
         script_dir = os.path.dirname(os.path.abspath(__file__))
         self.logo_path = os.path.join(script_dir, logo_filename)
         
-        self.test_type = "DevSecOps-Sonar"  # Categorización dinámica
+        self.test_type = "DevSecOps-Sonar"  
         self.metrics = {}
         self.issues = []
         self.stats = {}
@@ -58,7 +57,7 @@ class SonarQubeReportGenerator:
             spaceAfter=12,
             spaceBefore=12,
             fontName='Helvetica-Bold',
-            borderColor=colors.HexColor('#00e5bd'), # Cyan de Simon para mantener el estilo
+            borderColor=colors.HexColor('#00e5bd'), 
             borderWidth=2,
             borderPadding=8,
             borderRadius=3
@@ -78,13 +77,11 @@ class SonarQubeReportGenerator:
         canvas.saveState()
         width, height = letter
         
-        # 1. Dibujar el Logo
         if os.path.exists(self.logo_path):
             canvas.drawImage(self.logo_path, 40, height - 70, width=140, height=40, preserveAspectRatio=True, mask='auto')
         else:
             print(f"⚠️ ADVERTENCIA: No se encontró el logo en la ruta: {self.logo_path}")
             
-        # 2. Dibujar la tabla de clasificación a la derecha
         data = [
             ['Código:', self.test_type],
             ['Vigente desde:', datetime.now().strftime('%d/%m/%Y')],
@@ -105,12 +102,10 @@ class SonarQubeReportGenerator:
         t.wrapOn(canvas, width, height)
         t.drawOn(canvas, width - 220, height - 65)
         
-        # 3. Línea divisoria decorativa (Cyan del logo)
         canvas.setStrokeColor(colors.HexColor('#00e5bd'))
         canvas.setLineWidth(1.5)
         canvas.line(40, height - 80, width - 40, height - 80)
         
-        # 4. Pie de página simplificado
         canvas.setFont('Helvetica', 8)
         canvas.setFillColor(colors.gray)
         canvas.drawCentredString(width / 2.0, 30, f"Página {canvas.getPageNumber()}")
@@ -134,7 +129,6 @@ class SonarQubeReportGenerator:
             """Obtener datos reales desde el servidor de SonarQube con paginación ilimitada"""
             print(f"📡 Conectando a SonarQube en {self.sonar_url}...")
             
-            # 1. Obtener Métricas Generales (Bugs, Deuda, Quality Gate)
             metrics_keys = "alert_status,bugs,vulnerabilities,security_hotspots,code_smells,sqale_index"
             metrics_ep = f"/api/measures/component?component={self.project_key}&metricKeys={metrics_keys}"
             m_data = self._make_api_request(metrics_ep)
@@ -143,7 +137,6 @@ class SonarQubeReportGenerator:
                 for measure in m_data['component'].get('measures', []):
                     self.metrics[measure['metric']] = measure.get('value', '0')
 
-            # 2. Descargar ALL Issues (Bugs, Vulnerabilities, Code Smells)
             print("📥 Descargando todos los hallazgos (issues)...")
             self.issues = []
             page_index = 1
@@ -179,9 +172,7 @@ class SonarQubeReportGenerator:
                     
                 batch_hotspots = h_data['hotspots']
                 
-                # Formatear los hotspots para que el PDF los entienda como un "Issue" normal
                 for hotspot in batch_hotspots:
-                    # Los hotspots usan "vulnerabilityProbability" (HIGH, MEDIUM, LOW)
                     prob = hotspot.get('vulnerabilityProbability', 'UNKNOWN').upper()
                     self.issues.append({
                         'severity': prob, 
@@ -207,7 +198,6 @@ class SonarQubeReportGenerator:
         status = self.metrics.get('alert_status', 'UNKNOWN')
         status_color = '#27ae60' if status == 'OK' else '#c0392b'
         
-        # 🌟 NUEVO: Traducimos el estado crudo de Sonar a lenguaje corporativo
         display_status = "APROBADO" if status == 'OK' else "FALLIDO"
         
         debt_mins = int(self.metrics.get('sqale_index', 0))
@@ -279,8 +269,8 @@ class SonarQubeReportGenerator:
             doc = SimpleDocTemplate(
                 self.pdf_output_path,
                 pagesize=letter,
-                topMargin=100,    # Espacio para el header institucional
-                bottomMargin=50,  # Espacio para el footer
+                topMargin=100,    
+                bottomMargin=50,  
                 rightMargin=40,
                 leftMargin=40,
                 title=f"Reporte SonarQube - {self.project_key}"
@@ -288,7 +278,7 @@ class SonarQubeReportGenerator:
             
             elements = []
             
-            # Portada
+            
             elements.append(Spacer(1, 1*inch))
             elements.append(Paragraph("REPORTE DE CALIDAD Y ESTATISMO", self.styles['CustomTitle']))
             elements.append(Paragraph("Análisis SAST con SonarQube", self.styles['Heading2']))
@@ -303,11 +293,9 @@ class SonarQubeReportGenerator:
             
             elements.append(PageBreak())
             
-            # Secciones
             elements.extend(self.create_executive_summary())
             elements.extend(self.create_issues_section())
             
-            # Inyectamos el header y footer dinámico
             doc.build(elements, onFirstPage=self.draw_header, onLaterPages=self.draw_header)
             print(f"✓ PDF de SonarQube generado exitosamente: {self.pdf_output_path}")
             
