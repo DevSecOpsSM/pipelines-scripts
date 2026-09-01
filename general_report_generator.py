@@ -34,7 +34,8 @@ from reportlab.platypus import (
 
 from sm_findings_loader import aggregate, load_all
 from sm_report_style import (
-    CVSS_TABLE, SEV_FILL, SEV_ORDER, SMReportBase, esc,
+    CVSS_TABLE, PAGE_MARGIN_BOTTOM, PAGE_MARGIN_LEFT, PAGE_MARGIN_RIGHT,
+    PAGE_MARGIN_TOP, SEV_FILL, SEV_ORDER, SMReportBase, NumberedCanvas, esc,
 )
 
 
@@ -337,7 +338,8 @@ class GeneralReport(SMReportBase):
         doc = SimpleDocTemplate(
             self.pdf_path,
             pagesize=(8.5 * 72, 11 * 72),
-            topMargin=86, bottomMargin=54, leftMargin=40, rightMargin=40,
+            topMargin=PAGE_MARGIN_TOP, bottomMargin=PAGE_MARGIN_BOTTOM,
+            leftMargin=PAGE_MARGIN_LEFT, rightMargin=PAGE_MARGIN_RIGHT,
             title=f"Reporte Consolidado DevSecOps — {self.repo_name}",
             author="Área de Ciberseguridad · Simón Movilidad",
             subject=self.doc_code,
@@ -357,6 +359,7 @@ class GeneralReport(SMReportBase):
             elements,
             onFirstPage=self._draw_page_furniture,
             onLaterPages=self._draw_page_furniture,
+            canvasmaker=NumberedCanvas,
         )
 
         totals = aggregate(self.results)

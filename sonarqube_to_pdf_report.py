@@ -151,6 +151,16 @@ class SonarQubeReport(SMReportBase):
             return
         self.raw = data
 
+        # El Jenkinsfile marca scanError cuando el escaneo de ESTA corrida no se
+        # completó. Sin esta comprobación el reporte mostraría el último análisis
+        # exitoso del servidor —posiblemente de días atrás— como si correspondiera
+        # al commit actual.
+        if data.get("scanError"):
+            self.load_error = data["scanError"]
+            self.measures = {}
+            self.qg_status = "NO EVALUADO"
+            return
+
         self.project_key = data.get("projectKey", "")
         self.sonar_url = data.get("sonarUrl", "")
 

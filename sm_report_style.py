@@ -38,6 +38,7 @@ from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
+from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
@@ -48,14 +49,46 @@ from reportlab.platypus import (
 # PALETA INSTITUCIONAL
 # ════════════════════════════════════════════════════════════════════════════
 
-BLACK_HEADER = colors.HexColor("#1C1C1C")
-TURQUOISE = colors.HexColor("#00CCAF")
-TURQUOISE_LIGHT = colors.HexColor("#5CD2C1")
-TEXT_DARK = colors.HexColor("#1F2A36")
-TEXT_GRAY = colors.HexColor("#666666")
+BLACK_HEADER = colors.HexColor("#1C1C1C")     # relleno de fila de encabezado
+TURQUOISE = colors.HexColor("#00CCAF")        # Heading 2
+TURQUOISE_LIGHT = colors.HexColor("#5CD2C1")  # Heading 3
+TURQUOISE_BORDER = colors.HexColor("#3ECAB6") # borde del recuadro de Heading 1
+TEXT_DARK = colors.HexColor("#1F2A36")        # Title
+TEXT_GRAY = colors.HexColor("#666666")        # Subtitle
 BORDER_GRAY = colors.HexColor("#AEAAAA")
+TABLE_BORDER = colors.HexColor("#000000")     # w:sz=4 → 0.5 pt, color 000000
 ROW_ALT = colors.HexColor("#F7F7F7")
 WHITE = colors.white
+
+# ── Métricas exactas del template (Template SM Ciber.docx) ──────────────────
+# Extraídas del XML del documento, no estimadas a ojo.
+PAGE_MARGIN_TOP = 75.0      # w:top=1500 twips
+PAGE_MARGIN_BOTTOM = 60.0   # w:bottom=1200 twips
+PAGE_MARGIN_LEFT = 56.7     # w:left=1134 twips
+PAGE_MARGIN_RIGHT = 56.7    # w:right=1134 twips
+HEADER_DIST = 35.4          # w:header=708 twips
+FOOTER_DIST = 35.4          # w:footer=708 twips
+
+HEADER_LOGO_W = 65.1        # wp:extent cx en header2.xml
+HEADER_LOGO_H = 19.2        # wp:extent cy en header2.xml
+HEADER_RULE_W = 500.8       # ancho de la línea divisoria del encabezado
+
+WATERMARK_W = 467.3         # v:shape style width en header1.xml
+WATERMARK_H = 656.0         # v:shape style height en header1.xml
+# gain="19661f" (0.30) + blacklevel="22938f" (0.35) = efecto "decolorado" de Word.
+# Su equivalente visual en reportlab es un alfa bajo sobre la imagen original;
+# calibrado contra el PDF del template, donde el escudo se distingue con claridad.
+WATERMARK_ALPHA = 0.18
+
+FONT_SIZE_BODY = 9.5        # w:sz=19 en docDefaults
+FONT_SIZE_H1 = 13.0         # Heading 1
+FONT_SIZE_H2 = 11.0         # Heading 2
+FONT_SIZE_H3 = 9.5          # Heading 3
+FONT_SIZE_TITLE = 28.0      # Title
+FONT_SIZE_SUBTITLE = 24.0   # Subtitle
+FONT_SIZE_SMALL = 8.5       # w:sz=17, usado en encabezado/pie
+TABLE_BORDER_WIDTH = 0.5    # w:sz=4 → 4/8 pt
+H1_BORDER_WIDTH = 1.0       # w:sz=8 → 8/8 pt
 
 SEV_FILL = {
     "CRITICAL": colors.HexColor("#EFB0A8"),
@@ -103,17 +136,21 @@ CVSS_TABLE = {
 FONT_REGULAR = "Helvetica"
 FONT_BOLD = "Helvetica-Bold"
 FONT_MONO = "Courier"
+FONT_SERIF = "Times-Roman"   # sustituto de Georgia (Subtitle del template)
 
 
 def _register_fonts():
     """
-    Intenta registrar Helvetica Neue desde las rutas típicas de Windows/Linux.
-    Si no está disponible (caso normal en un agente Jenkins Linux), se mantiene
-    Helvetica, que es métricamente equivalente y está embebida en el core de PDF.
-    """
-    global FONT_REGULAR, FONT_BOLD
+    Registra Helvetica Neue y Georgia si están disponibles en el sistema.
 
-    candidates = [
+    En un agente Jenkins Linux normalmente no lo están: se mantienen entonces
+    Helvetica y Times-Roman, que son métricamente equivalentes y vienen
+    embebidas en el núcleo del formato PDF. El documento conserva las mismas
+    proporciones aunque el trazo difiera ligeramente.
+    """
+    global FONT_REGULAR, FONT_BOLD, FONT_SERIF
+
+    sans = [
         ("HelveticaNeue", "/usr/share/fonts/truetype/HelveticaNeue.ttf",
          "/usr/share/fonts/truetype/HelveticaNeue-Bold.ttf"),
         ("HelveticaNeue", "C:/Windows/Fonts/HelveticaNeue.ttf",
@@ -121,15 +158,25 @@ def _register_fonts():
         ("HelveticaNeue", "/Library/Fonts/HelveticaNeue.ttc",
          "/Library/Fonts/HelveticaNeue.ttc"),
     ]
-
-    for name, regular, bold in candidates:
+    for name, regular, bold in sans:
         try:
             if os.path.exists(regular) and os.path.exists(bold):
                 pdfmetrics.registerFont(TTFont(name, regular))
                 pdfmetrics.registerFont(TTFont(f"{name}-Bold", bold))
                 FONT_REGULAR = name
                 FONT_BOLD = f"{name}-Bold"
-                return
+                break
+        except Exception:
+            continue
+
+    for path in ("C:/Windows/Fonts/georgia.ttf",
+                 "/usr/share/fonts/truetype/msttcorefonts/Georgia.ttf",
+                 "/Library/Fonts/Georgia.ttf"):
+        try:
+            if os.path.exists(path):
+                pdfmetrics.registerFont(TTFont("Georgia", path))
+                FONT_SERIF = "Georgia"
+                break
         except Exception:
             continue
 
@@ -277,6 +324,44 @@ def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
 
 
 # ════════════════════════════════════════════════════════════════════════════
+# CANVAS CON NUMERACIÓN "PÁGINA X DE N"
+# ════════════════════════════════════════════════════════════════════════════
+
+class NumberedCanvas(canvas.Canvas):
+    """
+    Canvas de dos pasadas para poder escribir "Página X de N" en el pie.
+
+    reportlab no conoce el total de páginas mientras las va componiendo, así que
+    esta subclase acumula el estado de cada página y, al guardar el documento,
+    las vuelve a emitir ya con el total conocido — el mismo formato de pie que
+    usa el template corporativo.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._saved_states = []
+
+    def showPage(self):
+        self._saved_states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        total = len(self._saved_states)
+        for state in self._saved_states:
+            self.__dict__.update(state)
+            self._sm_total_pages = total
+            self._sm_redraw_furniture(total)
+            super().showPage()
+        super().save()
+
+    def _sm_redraw_furniture(self, total):
+        """Repinta el pie de esta página incorporando el total de páginas."""
+        painter = getattr(self, "_sm_footer_painter", None)
+        if painter:
+            painter(self, total)
+
+
+# ════════════════════════════════════════════════════════════════════════════
 # BASE DE REPORTE
 # ════════════════════════════════════════════════════════════════════════════
 
@@ -315,7 +400,7 @@ class SMReportBase:
 
     def __init__(self, json_path, pdf_path, repo_name="", branch_name="",
                  build_number="0", commit_sha="", repo_url="",
-                 logo_filename="Logo_Simon_Ultimo.png",
+                 logo_filename="Header_Simon.png",
                  watermark_filename="Escudo_Simon_Watermark.png"):
         self.json_path = json_path
         self.pdf_path = pdf_path
@@ -345,112 +430,148 @@ class SMReportBase:
     def _setup_styles(self):
         add = self.styles.add
 
+        # Todos los tamaños y colores replican los estilos del template
+        # corporativo (Title, Subtitle, Heading 1/2/3, Normal).
         add(ParagraphStyle(
-            name="SMCover", fontName=FONT_BOLD, fontSize=22, leading=27,
-            textColor=TEXT_DARK, alignment=TA_CENTER, spaceAfter=6,
+            name="SMCover", fontName=FONT_REGULAR, fontSize=FONT_SIZE_TITLE,
+            leading=FONT_SIZE_TITLE * 1.18, textColor=TEXT_DARK,
+            alignment=TA_CENTER, spaceAfter=8,
         ))
         add(ParagraphStyle(
-            name="SMCoverSub", fontName=FONT_REGULAR, fontSize=12, leading=16,
-            textColor=TEXT_GRAY, alignment=TA_CENTER, spaceAfter=24,
+            name="SMCoverSub", fontName=FONT_SERIF, fontSize=FONT_SIZE_SUBTITLE,
+            leading=FONT_SIZE_SUBTITLE * 1.18, textColor=TEXT_GRAY,
+            alignment=TA_CENTER, spaceAfter=26,
+        ))
+        # Heading 1: recuadro completo turquesa #3ECAB6 a 1 pt, como el template.
+        add(ParagraphStyle(
+            name="SMH1", fontName=FONT_BOLD, fontSize=FONT_SIZE_H1,
+            leading=FONT_SIZE_H1 * 1.3, textColor=TEXT_DARK,
+            spaceBefore=6, spaceAfter=11,
+            borderColor=TURQUOISE_BORDER, borderWidth=H1_BORDER_WIDTH,
+            borderPadding=7, borderRadius=2,
         ))
         add(ParagraphStyle(
-            name="SMH1", fontName=FONT_BOLD, fontSize=14, leading=18,
-            textColor=TEXT_DARK, spaceBefore=4, spaceAfter=10,
-            borderColor=TURQUOISE, borderWidth=1.2, borderPadding=8,
-            borderRadius=3,
+            name="SMH2", fontName=FONT_BOLD, fontSize=FONT_SIZE_H2,
+            leading=FONT_SIZE_H2 * 1.35, textColor=TURQUOISE,
+            spaceBefore=12, spaceAfter=6,
+        ))
+        # Heading 3 del template NO es negrita y va en turquesa claro.
+        add(ParagraphStyle(
+            name="SMH3", fontName=FONT_REGULAR, fontSize=FONT_SIZE_H3,
+            leading=FONT_SIZE_H3 * 1.35, textColor=TURQUOISE_LIGHT,
+            spaceBefore=10, spaceAfter=4,
         ))
         add(ParagraphStyle(
-            name="SMH2", fontName=FONT_BOLD, fontSize=11.5, leading=15,
-            textColor=TURQUOISE, spaceBefore=12, spaceAfter=6,
+            name="SMBody", fontName=FONT_REGULAR, fontSize=FONT_SIZE_BODY,
+            leading=FONT_SIZE_BODY * 1.38, textColor=TEXT_DARK,
+            alignment=TA_JUSTIFY, spaceAfter=6,
         ))
         add(ParagraphStyle(
-            name="SMH3", fontName=FONT_BOLD, fontSize=10, leading=13,
-            textColor=TEXT_DARK, spaceBefore=10, spaceAfter=4,
+            name="SMCell", fontName=FONT_REGULAR, fontSize=FONT_SIZE_SMALL,
+            leading=FONT_SIZE_SMALL * 1.28, textColor=TEXT_DARK,
+            alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
-            name="SMBody", fontName=FONT_REGULAR, fontSize=9.5, leading=13,
-            textColor=TEXT_DARK, alignment=TA_JUSTIFY, spaceAfter=6,
+            name="SMCellHead", fontName=FONT_BOLD, fontSize=FONT_SIZE_SMALL,
+            leading=FONT_SIZE_SMALL * 1.28, textColor=WHITE, alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
-            name="SMCell", fontName=FONT_REGULAR, fontSize=8, leading=10.5,
-            textColor=TEXT_DARK, alignment=TA_LEFT,
+            name="SMMono", fontName=FONT_MONO, fontSize=FONT_SIZE_SMALL - 0.5,
+            leading=FONT_SIZE_SMALL * 1.25, textColor=TEXT_DARK,
+            alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
-            name="SMCellHead", fontName=FONT_BOLD, fontSize=8, leading=10.5,
-            textColor=WHITE, alignment=TA_LEFT,
-        ))
-        add(ParagraphStyle(
-            name="SMMono", fontName=FONT_MONO, fontSize=7.5, leading=10,
-            textColor=TEXT_DARK, alignment=TA_LEFT,
-        ))
-        add(ParagraphStyle(
-            name="SMToc", fontName=FONT_REGULAR, fontSize=9.5, leading=15,
-            textColor=TEXT_DARK, leftIndent=12,
+            name="SMToc", fontName=FONT_REGULAR, fontSize=FONT_SIZE_BODY,
+            leading=FONT_SIZE_BODY * 1.55, textColor=TEXT_DARK, leftIndent=12,
         ))
 
     # ── Cabecera, pie y marca de agua ──────────────────────────────────────
 
     def _draw_page_furniture(self, canvas, doc):
+        """
+        Encabezado, pie y marca de agua replicando el template corporativo.
+
+        Medidas tomadas del XML de "Template SM Ciber.docx":
+        marca de agua 467.3 × 656 pt centrada, logo de encabezado 65.1 × 19.2 pt,
+        regla divisoria de 500.8 pt y pie "Confidencial · Página X".
+        """
         canvas.saveState()
         width, height = letter
 
-        # Marca de agua — escudo centrado, muy tenue, detrás del contenido
+        # ── Marca de agua ───────────────────────────────────────────────────
+        # En el template es una forma VML centrada respecto de los márgenes,
+        # con el efecto "decolorado" de Word (gain 0.30 / blacklevel 0.35).
         if os.path.exists(self.watermark_path):
             try:
                 canvas.saveState()
-                canvas.setFillAlpha(0.06)
-                canvas.setStrokeAlpha(0.06)
-                wm_w = 3.6 * inch
-                wm_h = 4.9 * inch
+                canvas.setFillAlpha(WATERMARK_ALPHA)
+                canvas.setStrokeAlpha(WATERMARK_ALPHA)
                 canvas.drawImage(
                     self.watermark_path,
-                    (width - wm_w) / 2.0, (height - wm_h) / 2.0,
-                    width=wm_w, height=wm_h,
+                    (width - WATERMARK_W) / 2.0,
+                    (height - WATERMARK_H) / 2.0,
+                    width=WATERMARK_W, height=WATERMARK_H,
                     preserveAspectRatio=True, mask="auto",
                 )
                 canvas.restoreState()
             except Exception:
                 pass
 
-        # Logo institucional
+        left = PAGE_MARGIN_LEFT
+        right = width - PAGE_MARGIN_RIGHT
+        header_top = height - HEADER_DIST
+
+        # ── Logo de encabezado ──────────────────────────────────────────────
         if os.path.exists(self.logo_path):
             try:
                 canvas.drawImage(
-                    self.logo_path, 40, height - 62,
-                    width=120, height=34,
+                    self.logo_path,
+                    left, header_top - HEADER_LOGO_H,
+                    width=HEADER_LOGO_W, height=HEADER_LOGO_H,
                     preserveAspectRatio=True, mask="auto",
                 )
             except Exception:
                 pass
 
-        # Bloque de identificación del documento (derecha)
-        canvas.setFont(FONT_REGULAR, 7.5)
+        # ── Identificación del documento (alineada a la derecha) ────────────
+        # El template usa una sola línea; aquí se emplean dos porque el código
+        # institucional del documento debe figurar en todas las páginas.
+        canvas.setFont(FONT_REGULAR, FONT_SIZE_SMALL - 1)
         canvas.setFillColor(TEXT_GRAY)
-        right = width - 40
-        canvas.drawRightString(right, height - 36, f"{self.TOOL_NAME} · {self.repo_name}")
-        canvas.drawRightString(right, height - 46, f"Código: {self.doc_code}")
+        line_h = (FONT_SIZE_SMALL - 1) * 1.3
         canvas.drawRightString(
-            right, height - 56,
-            f"Vigente desde: {self.scan_date.strftime('%d/%m/%Y')} · Clasificación: Confidencial",
+            right, header_top - line_h,
+            f"{self.TOOL_NAME} · {self.repo_name} · Ciberseguridad · "
+            f"{self.scan_date.strftime('%d/%m/%Y')}",
+        )
+        canvas.drawRightString(
+            right, header_top - line_h * 2,
+            f"{self.doc_code} · Clasificación: Confidencial",
         )
 
-        # Regla turquesa
+        # ── Regla divisoria del encabezado ──────────────────────────────────
+        rule_y = header_top - line_h * 2 - 7
         canvas.setStrokeColor(TURQUOISE)
-        canvas.setLineWidth(1.5)
-        canvas.line(40, height - 68, width - 40, height - 68)
+        canvas.setLineWidth(1.25)
+        canvas.line(left, rule_y, right, rule_y)
 
-        # Pie
-        canvas.setFont(FONT_REGULAR, 7.5)
-        canvas.setFillColor(TEXT_GRAY)
-        canvas.drawCentredString(
-            width / 2.0, 28,
-            f"Confidencial · Página {canvas.getPageNumber()}",
-        )
-        canvas.setStrokeColor(BORDER_GRAY)
-        canvas.setLineWidth(0.5)
-        canvas.line(40, 42, width - 40, 42)
+        # ── Pie ─────────────────────────────────────────────────────────────
+        # Se pinta en la segunda pasada de NumberedCanvas, cuando ya se conoce
+        # el total de páginas. Aquí solo se registra la función que lo hará.
+        canvas._sm_footer_painter = self._draw_footer
 
         canvas.restoreState()
+
+    def _draw_footer(self, canv, total_pages):
+        width, _ = letter
+        canv.saveState()
+        canv.setFont(FONT_REGULAR, FONT_SIZE_SMALL)
+        canv.setFillColor(TEXT_GRAY)
+        canv.drawCentredString(
+            width / 2.0, FOOTER_DIST - 8,
+            f"Confidencial · Página {canv.getPageNumber()} de {total_pages}",
+        )
+        canv.restoreState()
 
     # ── Bloques reutilizables ──────────────────────────────────────────────
 
@@ -462,7 +583,7 @@ class SMReportBase:
             ("FONTSIZE", (0, 0), (-1, -1), body_font_size),
             ("FONTNAME", (0, header_rows), (-1, -1), FONT_REGULAR),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("GRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
+            ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
             ("ROWBACKGROUNDS", (0, header_rows), (-1, -1), [WHITE, ROW_ALT]),
             ("TOPPADDING", (0, 0), (-1, -1), 5),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
@@ -870,7 +991,7 @@ class SMReportBase:
             header.setStyle(TableStyle([
                 ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#EDEDED")),
                 ("BACKGROUND", (1, 0), (1, 0), SEV_FILL[sev]),
-                ("GRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
+                ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
                 ("ALIGN", (1, 0), (1, 0), "CENTER"),
                 ("TOPPADDING", (0, 0), (-1, -1), 5),
@@ -892,7 +1013,7 @@ class SMReportBase:
                 detail.setStyle(TableStyle([
                     ("FONTSIZE", (0, 0), (-1, -1), 8),
                     ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("GRID", (0, 0), (-1, -1), 0.4, BORDER_GRAY),
+                    ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
                     ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F2F2F2")),
                     ("TOPPADDING", (0, 0), (-1, -1), 4),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
@@ -952,7 +1073,8 @@ class SMReportBase:
         doc = SimpleDocTemplate(
             self.pdf_path,
             pagesize=letter,
-            topMargin=86, bottomMargin=54, leftMargin=40, rightMargin=40,
+            topMargin=PAGE_MARGIN_TOP, bottomMargin=PAGE_MARGIN_BOTTOM,
+            leftMargin=PAGE_MARGIN_LEFT, rightMargin=PAGE_MARGIN_RIGHT,
             title=f"{self.TOOL_NAME} — {self.repo_name}",
             author="Área de Ciberseguridad · Simón Movilidad",
             subject=self.doc_code,
@@ -970,6 +1092,7 @@ class SMReportBase:
             elements,
             onFirstPage=self._draw_page_furniture,
             onLaterPages=self._draw_page_furniture,
+            canvasmaker=NumberedCanvas,
         )
 
         counts = self.severity_counts()

@@ -65,6 +65,12 @@ pipeline {
         string(name: 'SCRIPTS_REPO_URL',
                defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git',
                description: 'Repositorio central de scripts de reporte')
+        string(name: 'SONAR_PROJECT_KEY_SUFFIX',
+               defaultValue: '-jenkins',
+               description: 'Sufijo del projectKey en SonarQube. Community Build no soporta ' +
+                            'análisis por rama, así que el double check usa su propio proyecto ' +
+                            'para no sobrescribir lo que publica GitHub Actions. Déjalo vacío ' +
+                            'si prefieres compartir el mismo proyecto (la última corrida gana).')
     }
 
     environment {
@@ -104,10 +110,13 @@ pipeline {
                         returnStdout: true).trim()
                     env.REPORT_DIR = "${env.REPO_NAME}_Cybersecurity_Reports"
                     env.SRC_DIR    = "${WORKSPACE}/src"
+                    env.SONAR_PROJECT_KEY =
+                        "${env.REPO_NAME}${params.SONAR_PROJECT_KEY_SUFFIX}"
 
                     echo "Repositorio : ${env.REPO_NAME}"
                     echo "Rama        : ${params.BRANCH_NAME}"
                     echo "Reportes    : ${env.REPORT_DIR}"
+                    echo "Sonar key   : ${env.SONAR_PROJECT_KEY}"
                 }
 
                 // El código a escanear vive en src/ para poder excluir con
@@ -169,6 +178,51 @@ pipeline {
                     python3 -m pip install --quiet reportlab Pillow
                     echo "Dependencias de reporte instaladas."
                 '''
+
+                // ── Helper de escaneo en contenedor ──────────────────────────
+                // Jenkins corre DENTRO de un contenedor y habla con el daemon
+                // Docker del host. Por eso `docker run -v ${WORKSPACE}/src:/scan`
+                // NO funciona: la ruta se resuelve en el HOST, donde no existe,
+                // y Docker monta un directorio vacío. El escáner no ve nada y
+                // el reporte tampoco vuelve al workspace — falla en silencio.
+                //
+                // La solución es copiar el código hacia dentro y los resultados
+                // hacia fuera con `docker cp`, que sí atraviesa la frontera del
+                // contenedor. Es el mismo patrón que usaba la pipeline anterior.
+                writeFile file: 'tools/dockerscan.sh', text: '''#!/bin/sh
+# docker_scan <imagen> <dir_salida_host> <ruta_salida_contenedor> [args...]
+#
+#   1. crea el contenedor sin arrancarlo
+#   2. copia el código fuente a /scan y un /out vacío
+#   3. lo ejecuta
+#   4. extrae /out de vuelta al workspace
+#   5. elimina el contenedor
+docker_scan() {
+    IMAGE="$1"; HOST_OUT="$2"; CONT_OUT="$3"; shift 3
+
+    mkdir -p "$HOST_OUT" "${WORKSPACE}/tools/empty_out"
+
+    CID=$(docker create "$IMAGE" "$@" 2>/dev/null)
+    if [ -z "$CID" ]; then
+        echo "[docker_scan] No se pudo crear el contenedor de $IMAGE"
+        return 1
+    fi
+
+    # Sin la barra final: así docker CREA el directorio destino. Con "src/." el
+    # destino tendría que existir de antemano, y en un contenedor recién creado
+    # (aún sin arrancar) no se puede hacer mkdir.
+    docker cp "${SRC_DIR}"                   "$CID:/scan"       >/dev/null 2>&1
+    docker cp "${WORKSPACE}/tools/empty_out" "$CID:${CONT_OUT}" >/dev/null 2>&1
+
+    docker start -a "$CID" 2>&1
+    RC=$?
+
+    docker cp "$CID:${CONT_OUT}/." "$HOST_OUT/" >/dev/null 2>&1
+    docker rm -v "$CID" >/dev/null 2>&1
+    return $RC
+}
+'''
+                sh 'mkdir -p tools/empty_out && chmod +x tools/dockerscan.sh'
             }
         }
 
@@ -226,11 +280,29 @@ pipeline {
                             "semgrep==${SEMGREP_VERSION}" 2>/dev/null || \
                         python3 -m pip install --quiet "semgrep==${SEMGREP_VERSION}"
 
+                        # pip instala el ejecutable en ~/.local/bin, que no suele
+                        # estar en el PATH del agente. Sin esto el stage imprime
+                        # "semgrep: not found" y el pipeline reporta 0 hallazgos
+                        # como si el análisis hubiera pasado limpio.
+                        export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+
+                        if command -v semgrep >/dev/null 2>&1; then
+                            SEMGREP="semgrep"
+                        elif python3 -c "import semgrep" 2>/dev/null; then
+                            SEMGREP="python3 -m semgrep"
+                        else
+                            echo "ERROR: Semgrep no quedó instalado. El análisis SAST NO se ejecutó."
+                            echo '{"results":[],"errors":[{"message":"Semgrep no disponible en el agente"}],"version":"0"}' \
+                                > "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep/${REPO_NAME}_Semgrep_Report.json"
+                            exit 0
+                        fi
+                        echo "Semgrep disponible como: ${SEMGREP}"
+
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep"
                         cd "${SRC_DIR}"
 
                         # Mismos rulesets que sec-sast.yml en GitHub Actions.
-                        semgrep scan \
+                        ${SEMGREP} scan \
                             --config p/owasp-top-ten \
                             --config p/secrets \
                             --config p/ci \
@@ -256,7 +328,7 @@ pipeline {
                             --timeout 300 --max-memory 4000 . 2>&1 | tail -20
 
                         # SARIF para consumo por IA / automatización
-                        semgrep scan \
+                        ${SEMGREP} scan \
                             --config p/owasp-top-ten --config p/secrets --config p/ci \
                             --config p/golang --config p/gosec --config p/security-audit \
                             --config p/r2c-security-audit --config p/insecure-transport \
@@ -353,58 +425,52 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                         set +e
+                        . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Trivy"
-                        docker volume create trivy_db_data >/dev/null 2>&1
 
                         # --scanners vuln,secret,misconfig iguala la cobertura de
                         # Actions (antes Jenkins usaba solo vuln y era ciego a
                         # secretos y misconfiguración detectados por Trivy).
                         run_trivy() {
-                            FORMAT="$1"; OUTFILE="$2"; EXTRA="$3"
-                            docker run --rm \
-                                -v trivy_db_data:/root/.cache/trivy \
-                                -v "${SRC_DIR}:/scan:ro" \
-                                -v "${OUT}:/out" \
-                                "aquasec/trivy:${TRIVY_VERSION}" \
+                            docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
                                 fs /scan \
                                 --scanners vuln,secret,misconfig \
                                 --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN \
-                                --skip-dirs "/scan/devsecops" \
-                                --skip-dirs "/scan/.github" \
-                                --skip-dirs "/scan/node_modules" \
-                                --skip-dirs "/scan/vendor" \
-                                --skip-dirs "/scan/.venv" \
-                                --skip-dirs "/scan/dist" \
-                                --skip-dirs "/scan/build" \
-                                --skip-dirs "/scan/target" \
-                                --skip-files "/scan/Jenkinsfile" \
-                                --format "${FORMAT}" ${EXTRA} \
-                                --output "/out/${OUTFILE}" \
-                                --timeout 15m 2>&1 | tail -5
+                                --skip-dirs /scan/devsecops \
+                                --skip-dirs /scan/.github \
+                                --skip-dirs /scan/node_modules \
+                                --skip-dirs /scan/vendor \
+                                --skip-dirs /scan/.venv \
+                                --skip-dirs /scan/dist \
+                                --skip-dirs /scan/build \
+                                --skip-dirs /scan/target \
+                                --skip-files /scan/Jenkinsfile \
+                                --format "$1" \
+                                --output "/out/$2" \
+                                --timeout 15m 2>&1 | tail -6
                         }
 
-                        run_trivy json  "${REPO_NAME}_Trivy_Report.json"  ""
-                        run_trivy sarif "${REPO_NAME}_Trivy_Report.sarif" ""
+                        run_trivy json  "${REPO_NAME}_Trivy_Report.json"
+                        run_trivy sarif "${REPO_NAME}_Trivy_Report.sarif"
 
-                        # HTML nativo con la plantilla oficial de Aqua.
-                        curl -sSL -o "${WORKSPACE}/tools/trivy-html.tpl" \
+                        # HTML con la plantilla oficial de Aqua. La plantilla se
+                        # copia dentro del contenedor junto con el código.
+                        curl -sSL -o "${SRC_DIR}/.trivy-html.tpl" \
                             https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl
-                        docker run --rm \
-                            -v trivy_db_data:/root/.cache/trivy \
-                            -v "${SRC_DIR}:/scan:ro" \
-                            -v "${OUT}:/out" \
-                            -v "${WORKSPACE}/tools/trivy-html.tpl:/tpl/html.tpl:ro" \
-                            "aquasec/trivy:${TRIVY_VERSION}" \
+                        docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
                             fs /scan --scanners vuln,secret,misconfig \
-                            --skip-dirs "/scan/devsecops" --skip-dirs "/scan/.github" \
-                            --skip-dirs "/scan/node_modules" --skip-dirs "/scan/vendor" \
-                            --skip-files "/scan/Jenkinsfile" \
-                            --format template --template "@/tpl/html.tpl" \
+                            --skip-dirs /scan/devsecops --skip-dirs /scan/.github \
+                            --skip-dirs /scan/node_modules --skip-dirs /scan/vendor \
+                            --skip-files /scan/Jenkinsfile \
+                            --format template --template "@/scan/.trivy-html.tpl" \
                             --output "/out/${REPO_NAME}_Trivy_Report.html" \
                             --timeout 15m >/dev/null 2>&1
+                        rm -f "${SRC_DIR}/.trivy-html.tpl"
 
-                        [ -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ] || \
+                        if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ]; then
+                            echo "ADVERTENCIA: Trivy no produjo resultados."
                             echo '{"Results":[]}' > "${OUT}/${REPO_NAME}_Trivy_Report.json"
+                        fi
                         exit 0
                     '''
                 }
@@ -427,13 +493,16 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                         set +e
+                        . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Dependency_Check"
+
+                        # La caché NVD vive en un volumen nombrado: los volúmenes
+                        # sí funcionan en Docker-in-Docker (los gestiona el daemon),
+                        # a diferencia de los bind mounts de rutas del workspace.
                         docker volume create owasp_db_data >/dev/null 2>&1
 
-                        docker run --rm \
+                        CID=$(docker create \
                             -v owasp_db_data:/usr/share/dependency-check/data \
-                            -v "${SRC_DIR}:/scan:ro" \
-                            -v "${OUT}:/out" \
                             "owasp/dependency-check:${DC_VERSION}" \
                             --scan /scan \
                             --exclude "**/devsecops/**" \
@@ -450,16 +519,28 @@ pipeline {
                             --nvdApiDelay 6000 \
                             --nvdMaxRetryCount 10 \
                             --disableAssembly \
-                            --failOnCVSS 11 2>&1 | tail -15
+                            --failOnCVSS 11 2>/dev/null)
+
+                        if [ -n "$CID" ]; then
+                            docker cp "${SRC_DIR}"                   "$CID:/scan" >/dev/null 2>&1
+                            docker cp "${WORKSPACE}/tools/empty_out" "$CID:/out"  >/dev/null 2>&1
+                            docker start -a "$CID" 2>&1 | tail -15
+                            docker cp "$CID:/out/." "$OUT/" >/dev/null 2>&1
+                            docker rm -v "$CID" >/dev/null 2>&1
+                        else
+                            echo "ERROR: no se pudo crear el contenedor de Dependency-Check."
+                        fi
 
                         # Dependency-Check no permite fijar el nombre del archivo.
-                        cd "${OUT}"
+                        cd "$OUT"
                         [ -f dependency-check-report.json  ] && mv -f dependency-check-report.json  "${REPO_NAME}_Dependency_Check_Report.json"
                         [ -f dependency-check-report.html  ] && mv -f dependency-check-report.html  "${REPO_NAME}_Dependency_Check_Report.html"
                         [ -f dependency-check-report.sarif ] && mv -f dependency-check-report.sarif "${REPO_NAME}_Dependency_Check_Report.sarif"
 
-                        [ -s "${REPO_NAME}_Dependency_Check_Report.json" ] || \
+                        if [ ! -s "${REPO_NAME}_Dependency_Check_Report.json" ]; then
+                            echo "ADVERTENCIA: Dependency-Check no produjo reporte JSON."
                             echo '{"dependencies":[]}' > "${REPO_NAME}_Dependency_Check_Report.json"
+                        fi
                         exit 0
                     '''
                 }
@@ -482,22 +563,22 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                         set +e
+                        . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_KICS"
 
-                        docker run --rm \
-                            -v "${SRC_DIR}:/scan:ro" \
-                            -v "${OUT}:/out" \
-                            "checkmarx/kics:${KICS_VERSION}" \
+                        docker_scan "checkmarx/kics:${KICS_VERSION}" "$OUT" /out \
                             scan --path /scan \
                             --exclude-paths "/scan/devsecops,/scan/Jenkinsfile,/scan/.github,/scan/node_modules,/scan/vendor,/scan/dist,/scan/build,/scan/target" \
                             --report-formats "json,html,sarif" \
                             --output-path /out \
                             --output-name "${REPO_NAME}_KICS_Report" \
-                            --ignore-on-exit results 2>&1 | tail -12
+                            --ignore-on-exit results 2>&1 | tail -14
 
-                        [ -s "${OUT}/${REPO_NAME}_KICS_Report.json" ] || \
+                        if [ ! -s "${OUT}/${REPO_NAME}_KICS_Report.json" ]; then
+                            echo "ADVERTENCIA: KICS no produjo reporte JSON."
                             echo '{"queries":[],"severity_counters":{}}' \
-                            > "${OUT}/${REPO_NAME}_KICS_Report.json"
+                                > "${OUT}/${REPO_NAME}_KICS_Report.json"
+                        fi
                         exit 0
                     '''
                 }
@@ -520,16 +601,14 @@ pipeline {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                         set +e
+                        . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Checkov"
 
                         # Sin --framework: se evalúan todos los frameworks que
                         # Checkov detecte (Dockerfile, Kubernetes, secretos,
                         # Terraform si existe). El repositorio escaneado puede o
                         # no traer IaC; Checkov simplemente no reporta lo ausente.
-                        docker run --rm \
-                            -v "${SRC_DIR}:/scan:ro" \
-                            -v "${OUT}:/out" \
-                            "bridgecrew/checkov:${CHECKOV_VERSION}" \
+                        docker_scan "bridgecrew/checkov:${CHECKOV_VERSION}" "$OUT" /out \
                             --directory /scan \
                             --skip-path "devsecops" \
                             --skip-path ".github" \
@@ -541,15 +620,17 @@ pipeline {
                             --skip-path "target" \
                             --output json --output sarif \
                             --output-file-path /out \
-                            --soft-fail 2>&1 | tail -8
+                            --soft-fail 2>&1 | tail -10
 
-                        cd "${OUT}"
+                        cd "$OUT"
                         [ -f results_json.json  ] && mv -f results_json.json  "${REPO_NAME}_Checkov_Report.json"
                         [ -f results_sarif.sarif ] && mv -f results_sarif.sarif "${REPO_NAME}_Checkov_Report.sarif"
 
-                        [ -s "${REPO_NAME}_Checkov_Report.json" ] || \
+                        if [ ! -s "${REPO_NAME}_Checkov_Report.json" ]; then
+                            echo "ADVERTENCIA: Checkov no produjo reporte JSON."
                             echo '{"results":{"failed_checks":[],"passed_checks":[]},"summary":{}}' \
-                            > "${REPO_NAME}_Checkov_Report.json"
+                                > "${REPO_NAME}_Checkov_Report.json"
+                        fi
                         exit 0
                     '''
                 }
@@ -635,20 +716,33 @@ pipeline {
                         export PATH="$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}/bin:$PATH"
 
                         cd "${SRC_DIR}"
-                        # sonar.branch.name evita que este double check sobre main
-                        # pise los resultados que Actions publica desde la rama de
-                        # corrección en el mismo projectKey.
+                        rm -rf .scannerwork
+
+                        # NO se usa sonar.branch.name: el análisis de ramas exige
+                        # Developer Edition y en Community Build aborta el escaneo
+                        # entero ("Validation of project failed"). Para no pisar los
+                        # resultados que Actions publica desde la rama de corrección,
+                        # el double check escribe en su propio projectKey.
                         sonar-scanner \
-                            -Dsonar.projectKey="${REPO_NAME}" \
-                            -Dsonar.projectName="${REPO_NAME}" \
+                            -Dsonar.projectKey="${SONAR_PROJECT_KEY}" \
+                            -Dsonar.projectName="${SONAR_PROJECT_KEY}" \
                             -Dsonar.projectVersion="${BUILD_NUMBER}" \
-                            -Dsonar.branch.name="jenkins-${BRANCH_NAME}" \
                             -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
                             -Dsonar.token="${SONAR_TOKEN}" \
                             -Dsonar.sources=. \
                             -Dsonar.sourceEncoding=UTF-8 \
                             -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/dist/**,**/build/**,**/target/**,**/*.min.js,**/*.min.css,**/coverage/**" \
                             -Dsonar.qualitygate.wait=false 2>&1 | tail -20
+
+                        # .scannerwork/report-task.txt solo existe si el escaneo se
+                        # envió al servidor. Su ausencia es la señal de que ESTA
+                        # corrida no analizó nada.
+                        if [ -f .scannerwork/report-task.txt ]; then
+                            echo "OK" > "${WORKSPACE}/.sonar_scan_ok"
+                        else
+                            rm -f "${WORKSPACE}/.sonar_scan_ok"
+                            echo "ERROR: el escaneo de SonarQube no se completó en esta corrida."
+                        fi
                         exit 0
                     '''
                 }
@@ -674,17 +768,40 @@ pipeline {
                         fi
 
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_SonarQube"
+
+                        # Si el escaneo de esta corrida no se completó, la API de
+                        # SonarQube seguiría devolviendo el ÚLTIMO análisis exitoso
+                        # —de días atrás— y el reporte lo presentaría como si fuera
+                        # de este commit. Se corta aquí para no publicar datos
+                        # obsoletos como evidencia del build actual.
+                        if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ]; then
+                            echo "SonarQube: sin análisis válido en esta corrida."
+                            echo "Se OMITE la descarga para no reportar datos de un análisis anterior."
+                            printf '%s' '{"projectKey":"","sonarUrl":"","measures":{},"issues":[],"hotspots":[],"qualityGate":{},"scanError":"El escaneo de SonarQube no se completó en esta ejecución; no hay datos atribuibles a este commit."}' \
+                                > "${OUT}/${REPO_NAME}_SonarQube_Report.json"
+                        fi
+
                         cd "${WORKSPACE}/devsecops_tools"
-                        python3 sonarqube_to_pdf_report.py \
-                            --mode api \
-                            --sonar-url "${SONAR_HOST_URL_LOCAL}" \
-                            --token "${SONAR_TOKEN}" \
-                            --project-key "${REPO_NAME}" \
-                            --json-out "${OUT}/${REPO_NAME}_SonarQube_Report.json" \
-                            --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_SonarQube_Quality_Analysis.pdf" \
-                            --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
-                            --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
-                            --repo-url "${REPO_URL}"
+                        if [ -f "${WORKSPACE}/.sonar_scan_ok" ]; then
+                            python3 sonarqube_to_pdf_report.py \
+                                --mode api \
+                                --sonar-url "${SONAR_HOST_URL_LOCAL}" \
+                                --token "${SONAR_TOKEN}" \
+                                --project-key "${SONAR_PROJECT_KEY}" \
+                                --json-out "${OUT}/${REPO_NAME}_SonarQube_Report.json" \
+                                --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_SonarQube_Quality_Analysis.pdf" \
+                                --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
+                                --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
+                                --repo-url "${REPO_URL}"
+                        else
+                            python3 sonarqube_to_pdf_report.py \
+                                --mode file \
+                                --json-in "${OUT}/${REPO_NAME}_SonarQube_Report.json" \
+                                --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_SonarQube_Quality_Analysis.pdf" \
+                                --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
+                                --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
+                                --repo-url "${REPO_URL}"
+                        fi
                         exit 0
                     '''
                     script { summarize('SonarQube') }
