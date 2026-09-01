@@ -1,577 +1,865 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+// PIPELINE DEVSECOPS — DOUBLE CHECK POST-MERGE · CIBERSEGURIDAD SIMÓN MOVILIDAD
+// ═══════════════════════════════════════════════════════════════════════════════
+//
+// Gemelo del pipeline de GitHub Actions (repositorio pipelines-centrales).
+// Actions valida el Pull Request; esta pipeline revalida sobre `main` después
+// del merge y emite la evidencia formal de deuda técnica.
+//
+// OCHO MOTORES:
+//   Semgrep · Gitleaks · Trivy · OWASP Dependency-Check
+//   KICS · Checkov · Hadolint · SonarQube
+//
+// Este archivo está pensado para PEGARSE directamente en el campo "Pipeline
+// script" de una tarea de Jenkins. Todo recurso externo (scripts de reporte,
+// logo, plantillas) se descarga en tiempo de ejecución desde el repositorio
+// central de scripts, por lo que NO requiere archivos en el repo escaneado.
+//
+// SALIDA (artefactos de Jenkins):
+//   {REPO}_Cybersecurity_Reports/
+//       {REPO}_KICS/              json · html · sarif
+//       {REPO}_Dependency_Check/  json · html · sarif
+//       {REPO}_Trivy/             json · html · sarif
+//       {REPO}_Checkov/           json · sarif
+//       {REPO}_Gitleaks/          json · sarif
+//       {REPO}_Hadolint/          json · sarif
+//       {REPO}_Semgrep/           json · sarif
+//       {REPO}_SonarQube/         json
+//       {REPO}_Reports/           9 PDF (8 por motor + consolidado)
+//
+// CODIFICACIÓN DE DOCUMENTOS:
+//   SM-CYBER-{REPO_NAME}-{MOTOR}-{BUILD_NUMBER}
+//
+// EXCLUSIONES (aplicadas de forma homogénea en los ocho motores):
+//   devsecops/ · Jenkinsfile · .github/workflows/ · el propio directorio de
+//   reportes · node_modules · vendor · .venv · dist · build · target · .git
+//   Esto evita que la pipeline se reporte a sí misma dentro de los resultados.
+// ═══════════════════════════════════════════════════════════════════════════════
+
 pipeline {
     agent any
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+        timeout(time: 3, unit: 'HOURS')
+        // Dos corridas simultáneas del mismo repo compartirían los volúmenes de
+        // caché de Trivy/Dependency-Check y el mismo projectKey de SonarQube.
+        disableConcurrentBuilds()
+    }
+
     triggers {
         githubPush()
     }
+
     parameters {
-        string(name: 'REPO_URL', defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git', description: 'URL de tu repositorio')
-        string(name: 'GIT_CREDENTIALS', defaultValue: 'github-token', description: 'ID de la credencial en Jenkins')
-        string(name: 'BRANCH_NAME', defaultValue: 'main', description: 'Rama a escanear')
-        string(name: 'SCRIPTS_REPO_URL', defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git', description: 'URL del repositorio central de scripts')
+        string(name: 'REPO_URL',
+               defaultValue: 'https://github.com/Simon-Movilidad/REPO.git',
+               description: 'URL del repositorio a escanear')
+        string(name: 'GIT_CREDENTIALS',
+               defaultValue: 'github-token',
+               description: 'ID de la credencial de Jenkins con acceso al repositorio')
+        string(name: 'BRANCH_NAME',
+               defaultValue: 'main',
+               description: 'Rama a escanear (el double check corre sobre main)')
+        string(name: 'SCRIPTS_REPO_URL',
+               defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git',
+               description: 'Repositorio central de scripts de reporte')
     }
+
     environment {
-        REPORT_DIR = "devsecops-reports-output"
-        SONAR_HOST_URL_LOCAL = "http://sonarqube:9000"
-        SONAR_TOKEN = credentials('sonar-token')
-        NVD_API_KEY = credentials('NVD-API-Key')
+        SONAR_HOST_URL_LOCAL = 'http://sonarqube:9000'
+        SONAR_TOKEN          = credentials('sonar-token')
+        NVD_API_KEY          = credentials('NVD-API-Key')
+
+        // ── Versiones fijadas ───────────────────────────────────────────────
+        // Sin pinning, una publicación upstream desincroniza silenciosamente
+        // este pipeline respecto de su gemelo en GitHub Actions.
+        KICS_VERSION      = 'v2.1.11'
+        GITLEAKS_VERSION  = '8.18.2'
+        TRIVY_VERSION     = '0.58.1'
+        CHECKOV_VERSION   = '3.2.334'
+        HADOLINT_VERSION  = 'v2.12.0'
+        SEMGREP_VERSION   = '1.97.0'
+        DC_VERSION        = '11.1.0'
+        SONAR_SCANNER_VER = '6.2.1.4610'
+        JQ_VERSION        = 'jq-1.7.1'
     }
+
     stages {
-        // ==============================================================================
-        // 1. PREPARACIÓN Y DETECCIÓN DINÁMICA DE LENGUAJES
-        // ==============================================================================
-        stage('🧹 Checkout y Detección Dinámica') {
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 1 · PREPARACIÓN
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Preparación y checkout') {
             steps {
                 cleanWs()
                 script {
-                    echo "🚀 Iniciando escaneo profundo (Full History) para: ${params.REPO_URL}"
+                    // ── Identidad del análisis, derivada del REPO_URL ────────
+                    // El nombre del repo va dentro del código del documento: eso
+                    // garantiza unicidad entre tareas distintas de Jenkins aunque
+                    // ambas vayan por su build #1.
+                    env.REPO_NAME  = sh(
+                        script: "basename -s .git '${params.REPO_URL}'",
+                        returnStdout: true).trim()
+                    env.REPORT_DIR = "${env.REPO_NAME}_Cybersecurity_Reports"
+                    env.SRC_DIR    = "${WORKSPACE}/src"
+
+                    echo "Repositorio : ${env.REPO_NAME}"
+                    echo "Rama        : ${params.BRANCH_NAME}"
+                    echo "Reportes    : ${env.REPORT_DIR}"
+                }
+
+                // El código a escanear vive en src/ para poder excluir con
+                // precisión el directorio de reportes y las herramientas.
+                dir('src') {
                     checkout([
                         $class: 'GitSCM',
                         branches: [[name: params.BRANCH_NAME]],
-                        doGenerateSubmoduleConfigurations: false,
                         extensions: [
-                            [$class: 'CloneOption', depth: 0, noTags: false, reference: '', shallow: false],
+                            [$class: 'CloneOption', depth: 0, noTags: false, shallow: false],
                             [$class: 'CleanBeforeCheckout', deleteUntrackedNestedRepositories: true]
                         ],
-                        submoduleCfg: [],
-                        userRemoteConfigs: [[credentialsId: params.GIT_CREDENTIALS, url: params.REPO_URL]]
+                        userRemoteConfigs: [[
+                            credentialsId: params.GIT_CREDENTIALS,
+                            url: params.REPO_URL
+                        ]]
                     ])
-                    // 🔍 Detección Inteligente de Lenguajes basada en manifiestos
-                    env.HAS_GO = (sh(script: 'find . -maxdepth 3 -name "go.mod" | wc -l', returnStdout: true).trim().toInteger() > 0).toString()
-                    env.HAS_NODE = (sh(script: 'find . -maxdepth 3 -name "package.json" | wc -l', returnStdout: true).trim().toInteger() > 0).toString()
-                    env.HAS_PYTHON = (sh(script: 'find . -maxdepth 3 -name "requirements.txt" -o -name "*.py" | wc -l', returnStdout: true).trim().toInteger() > 0).toString()
-                    env.HAS_JAVA = (sh(script: 'find . -maxdepth 3 -name "pom.xml" -o -name "build.gradle" | wc -l', returnStdout: true).trim().toInteger() > 0).toString()
-                    env.HAS_CSHARP = (sh(script: 'find . -maxdepth 3 -name "*.csproj" -o -name "*.sln" | wc -l', returnStdout: true).trim().toInteger() > 0).toString()
-                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-                    echo " 🧬 MATRIZ DE LENGUAJES DETECTADOS"
-                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-                    echo " • Go (Golang)           : ${env.HAS_GO == 'true' ? '✅ SI' : '❌ NO'}"
-                    echo " • Node.js (JS/TS/Astro) : ${env.HAS_NODE == 'true' ? '✅ SI' : '❌ NO'}"
-                    echo " • Python                : ${env.HAS_PYTHON == 'true' ? '✅ SI' : '❌ NO'}"
-                    echo " • Java (Maven/Gradle)   : ${env.HAS_JAVA == 'true' ? '✅ SI' : '❌ NO'}"
-                    echo " • C# (.NET)             : ${env.HAS_CSHARP == 'true' ? '✅ SI' : '❌ NO'}"
-                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
                 }
-                sh "mkdir -p ${REPORT_DIR}/sonarqube ${REPORT_DIR}/security ${REPORT_DIR}/dependency-check ${REPORT_DIR}/govulncheck ${REPORT_DIR}/npm-audit"
+
+                script {
+                    env.COMMIT_SHA = sh(
+                        script: "cd '${env.SRC_DIR}' && git rev-parse HEAD",
+                        returnStdout: true).trim()
+                    echo "Commit      : ${env.COMMIT_SHA}"
+                }
+
+                // Estructura de salida completa
                 sh '''
-                echo "📥 Preparando dependencias del pipeline (jq)..."
-                curl -sL -o jq https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64
-                chmod +x ./jq
+                    set -e
+                    for TOOL in KICS Dependency_Check Trivy Checkov Gitleaks \
+                                Hadolint Semgrep SonarQube Reports; do
+                        mkdir -p "${REPORT_DIR}/${REPO_NAME}_${TOOL}"
+                    done
+                    mkdir -p tools
+                    echo "Estructura de reportes creada."
+                '''
+
+                // Utilidades del pipeline
+                sh '''
+                    set -e
+                    if [ ! -x tools/jq ]; then
+                        curl -sSL -o tools/jq \
+                            "https://github.com/jqlang/jq/releases/download/${JQ_VERSION}/jq-linux-amd64"
+                        chmod +x tools/jq
+                    fi
+                    tools/jq --version
+                '''
+
+                // Repositorio central de scripts (reportes PDF, quality gate)
+                dir('devsecops_tools') {
+                    git branch: 'main',
+                        credentialsId: params.GIT_CREDENTIALS,
+                        url: params.SCRIPTS_REPO_URL
+                }
+
+                sh '''
+                    python3 -m pip install --quiet --break-system-packages \
+                        reportlab Pillow 2>/dev/null || \
+                    python3 -m pip install --quiet reportlab Pillow
+                    echo "Dependencias de reporte instaladas."
                 '''
             }
         }
-        // ==============================================================================
-        // 2. STAGES CONDICIONALES (Se activan solo si se detecta el lenguaje)
-        // ==============================================================================
-        // --- AUDITORÍA NATIVA GO ---
-        stage('🐹 Go Vulnerability Check') {
-            when { environment name: 'HAS_GO', value: 'true' }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 2 · DETECCIÓN DE LENGUAJES (informativa)
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Detección de tecnologías') {
             steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    sh '''
-                    if [ ! -d "$HOME/go-env/go" ]; then
-                        echo "📥 Instalando Go localmente..."
-                        curl -sL -o go.tar.gz https://go.dev/dl/go1.22.0.linux-amd64.tar.gz
-                        mkdir -p $HOME/go-env
-                        tar -C $HOME/go-env -xzf go.tar.gz
-                        rm go.tar.gz
-                    fi
-                    export GOROOT=$HOME/go-env/go
-                    export GOPATH=$HOME/go-workspace
-                    export PATH=$GOROOT/bin:$GOPATH/bin:$PATH
-                    go install golang.org/x/vuln/cmd/govulncheck@latest
-                    ABS_REPORT_PATH="$(pwd)/${REPORT_DIR}/govulncheck/results.txt"
-                    echo "--- REPORTE DE VULNERABILIDADES GO ---" > "$ABS_REPORT_PATH"
-                    find . -name "go.mod" -not -path "*/.github/workflows/*" | while read modfile; do
-                        dir=$(dirname "$modfile")
-                        echo "🔎 Analizando módulo en: $dir" | tee -a "$ABS_REPORT_PATH"
-                        cd "$dir"
-                        govulncheck ./... >> "$ABS_REPORT_PATH" 2>&1 || true
-                        cd - > /dev/null
-                        echo "---------------------------------------" >> "$ABS_REPORT_PATH"
-                    done
-                    echo "✅ Análisis de Go finalizado."
-                    '''
-                }
-            }
-        }
-        // --- AUDITORÍA NATIVA JAVASCRIPT / TYPESCRIPT / ASTRO ---
-        stage('📦 NPM Vulnerability Check') {
-            when { environment name: 'HAS_NODE', value: 'true' }
-            steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    sh '''
-                    if [ ! -d "$HOME/node-env" ]; then
-                        echo "📥 Instalando Node.js v20 localmente..."
-                        curl -sL -o node.tar.gz https://nodejs.org/dist/v20.11.1/node-v20.11.1-linux-x64.tar.gz
-                        mkdir -p $HOME/node-env
-                        tar -xzf node.tar.gz -C $HOME/node-env --strip-components=1
-                        rm node.tar.gz
-                    fi
-                    export PATH=$HOME/node-env/bin:$PATH
-                    ABS_REPORT_PATH="$(pwd)/${REPORT_DIR}/npm-audit/results.txt"
-                    echo "--- REPORTE DE VULNERABILIDADES NPM ---" > "$ABS_REPORT_PATH"
-                    find . -name "package.json" -not -path "*/node_modules/*" -not -path "*/.github/workflows/*" | while read pkgfile; do
-                        dir=$(dirname "$pkgfile")
-                        echo "🔎 Analizando módulo JS en: $dir" | tee -a "$ABS_REPORT_PATH"
-                        cd "$dir"
-                        npm install --no-audit --no-fund --ignore-scripts >> /dev/null 2>&1 || true
-                        npm audit >> "$ABS_REPORT_PATH" 2>&1 || true
-                        cd - > /dev/null
-                        echo "---------------------------------------" >> "$ABS_REPORT_PATH"
-                    done
-                    echo "✅ Análisis de Node/NPM finalizado."
-                    '''
-                }
-            }
-        }
-        // ==============================================================================
-        // 3. STAGES UNIVERSALES (Se ejecutan siempre, soportan múltiples lenguajes)
-        // ==============================================================================
-        // --- SEGURIDAD DE INFRAESTRUCTURA (KICS) ---
-        stage('🏗️ KICS Analysis') {
-            steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    sh '''
-                    echo "⚙️ Ejecutando KICS en contenedor totalmente aislado..."
-                    CONTAINER_ID=$(docker create -w /workspace checkmarx/kics:latest scan \
-                        -p /workspace/src \
-                        --exclude-paths "/workspace/src/devsecops,/workspace/src/Jenkinsfile,/workspace/src/.github/workflows" \
-                        -o /workspace/src/${REPORT_DIR}/security \
-                        --output-name kics-report --report-formats html,json)
-                    docker cp . $CONTAINER_ID:/workspace/src
-                    docker start -a $CONTAINER_ID || true
-                    docker cp $CONTAINER_ID:/workspace/src/${REPORT_DIR}/security/kics-report.html ./${REPORT_DIR}/security/ || true
-                    docker cp $CONTAINER_ID:/workspace/src/${REPORT_DIR}/security/kics-report.json ./${REPORT_DIR}/security/ || true
-                    docker rm -v $CONTAINER_ID
-                    '''
-                }
-            }
-        }
-        stage('⚖️️ KICS Quality gate check') {
-            steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    script {
-                        def jsonPath = "${REPORT_DIR}/security/kics-report.json"
-                        def metrics = sh(script: "if [ -s ${jsonPath} ]; then ./jq -r '[(.severity_counters.CRITICAL // 0), (.severity_counters.HIGH // 0), (.severity_counters.MEDIUM // 0), (.severity_counters.LOW // 0), (.severity_counters.INFO // 0)] | join(\" \")' ${jsonPath}; else echo '0 0 0 0 0'; fi", returnStdout: true).trim()
-                        def values = metrics.split(" ")
-                        def critVulns = values[0].toInteger()
-                        def highVulns = values[1].toInteger()
-                        def medVulns  = values[2].toInteger()
-                        def lowVulns  = values[3].toInteger()
-                        def infoVulns = values[4].toInteger()
-                        def totalVulns = critVulns + highVulns + medVulns + lowVulns + infoVulns
-                        echo """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         📊 RESUMEN DE HALLAZGOS KICS (IaC)
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         🔴 CRÍTICAS : ${critVulns}
-         🟠 ALTAS    : ${highVulns}
-         🟡 MEDIAS   : ${medVulns}
-         🟢 BAJAS    : ${lowVulns}
-         🔵 INFO     : ${infoVulns}
-         ---------------------------------------
-         📋 TOTAL    : ${totalVulns}
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
-                        if (critVulns > 0 || highVulns > 0) {
-                            unstable("🚨 KICS Quality Gate: Se encontraron vulnerabilidades Críticas (${critVulns}) y Altas (${highVulns}) en la infraestructura.")
-                        } else {
-                            echo "✅ KICS Quality Gate Aprobado."
-                        }
+                script {
+                    // Detección informativa: se excluyen los mismos paths que
+                    // el resto del pipeline para no reportar tecnologías que
+                    // solo existen en dependencias de terceros.
+                    def has = { pattern ->
+                        sh(script: """
+                            cd '${env.SRC_DIR}' && find . -maxdepth 4 -name '${pattern}' \
+                                -not -path './.git/*' \
+                                -not -path './devsecops/*' \
+                                -not -path './.github/*' \
+                                -not -path './node_modules/*' \
+                                -not -path './vendor/*' \
+                                -print -quit 2>/dev/null | head -1
+                        """, returnStdout: true).trim() ? 'SI' : 'NO'
                     }
+
+                    env.HAS_DOCKER = has('Dockerfile*')
+                    env.HAS_TF     = has('*.tf')
+
+                    echo """
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  TECNOLOGÍAS DETECTADAS — ${env.REPO_NAME}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  Go (go.mod)              : ${has('go.mod')}
+  Node.js (package.json)   : ${has('package.json')}
+  Python (requirements)    : ${has('requirements.txt')}
+  Java (pom.xml/gradle)    : ${has('pom.xml')}
+  C# (.csproj)             : ${has('*.csproj')}
+  Dockerfile               : ${env.HAS_DOCKER}
+  Terraform (.tf)          : ${env.HAS_TF}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+"""
                 }
             }
         }
-        // --- SEGURIDAD DE SECRETOS (GITLEAKS - MODO HISTORIAL) ---
-        stage('🔑 Gitleaks Analysis') {
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 3 · SEMGREP — SAST  [MOTOR NUEVO · paridad con Actions]
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Semgrep · SAST') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
-                    if [ ! -f "gitleaks" ]; then
-                        echo "📥 Descargando Gitleaks..."
-                        curl -sL -o gitleaks.tar.gz https://github.com/gitleaks/gitleaks/releases/download/v8.18.2/gitleaks_8.18.2_linux_x64.tar.gz
-                        tar -xzf gitleaks.tar.gz gitleaks && rm gitleaks.tar.gz
-                    fi
-                    echo "⚙️ Ejecutando Gitleaks (Modo Historial Completo)..."
-                    # Al NO usar --no-git, escanea toda la historia
-                    ./gitleaks detect --source="." \
-                        --report-path="${REPORT_DIR}/security/gitleaks-raw.json" \
-                        --report-format=json || true
-                    echo "🧹 Filtrando herramientas DevSecOps..."
-                    if [ -s "${REPORT_DIR}/security/gitleaks-raw.json" ]; then
-                        ./jq 'map(select((.File | startswith("devsecops") | not) and (.File != "Jenkinsfile")))' \
-                        "${REPORT_DIR}/security/gitleaks-raw.json" > "${REPORT_DIR}/security/gitleaks-report.json"
-                    else
-                        echo "[]" > "${REPORT_DIR}/security/gitleaks-report.json"
-                    fi
+                        set +e
+                        echo "Instalando Semgrep ${SEMGREP_VERSION}..."
+                        python3 -m pip install --quiet --break-system-packages \
+                            "semgrep==${SEMGREP_VERSION}" 2>/dev/null || \
+                        python3 -m pip install --quiet "semgrep==${SEMGREP_VERSION}"
+
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep"
+                        cd "${SRC_DIR}"
+
+                        # Mismos rulesets que sec-sast.yml en GitHub Actions.
+                        semgrep scan \
+                            --config p/owasp-top-ten \
+                            --config p/secrets \
+                            --config p/ci \
+                            --config p/golang \
+                            --config p/gosec \
+                            --config p/security-audit \
+                            --config p/r2c-security-audit \
+                            --config p/insecure-transport \
+                            --exclude=devsecops \
+                            --exclude=Jenkinsfile \
+                            --exclude=.github \
+                            --exclude=.git \
+                            --exclude=node_modules \
+                            --exclude=vendor \
+                            --exclude=.venv \
+                            --exclude=venv \
+                            --exclude=dist \
+                            --exclude=build \
+                            --exclude=target \
+                            --exclude='*.min.js' \
+                            --exclude='*.min.css' \
+                            --json --output "${OUT}/${REPO_NAME}_Semgrep_Report.json" \
+                            --timeout 300 --max-memory 4000 . 2>&1 | tail -20
+
+                        # SARIF para consumo por IA / automatización
+                        semgrep scan \
+                            --config p/owasp-top-ten --config p/secrets --config p/ci \
+                            --config p/golang --config p/gosec --config p/security-audit \
+                            --config p/r2c-security-audit --config p/insecure-transport \
+                            --exclude=devsecops --exclude=Jenkinsfile --exclude=.github \
+                            --exclude=.git --exclude=node_modules --exclude=vendor \
+                            --exclude=.venv --exclude=venv --exclude=dist \
+                            --exclude=build --exclude=target \
+                            --sarif --output "${OUT}/${REPO_NAME}_Semgrep_Report.sarif" \
+                            --timeout 300 --max-memory 4000 . >/dev/null 2>&1
+
+                        [ -s "${OUT}/${REPO_NAME}_Semgrep_Report.json" ] || \
+                            echo '{"results":[],"errors":[],"version":"0"}' \
+                            > "${OUT}/${REPO_NAME}_Semgrep_Report.json"
+                        exit 0
                     '''
                 }
             }
         }
-        stage('🛡 Gitleaks Quality gate check') {
+
+        stage('Semgrep · Quality gate') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    script {
-                        def secretsFound = sh(script: "if [ -s ${REPORT_DIR}/security/gitleaks-report.json ]; then ./jq '. | length' ${REPORT_DIR}/security/gitleaks-report.json; else echo '0'; fi", returnStdout: true).trim()
-                        echo "📊 Gitleaks - Secretos detectados: ${secretsFound}"
-                        if (secretsFound != "0" && secretsFound.toInteger() > 0) {
-                            unstable("🚨 Gitleaks Quality Gate: Se detectaron ${secretsFound} posibles credenciales/secretos expuestos.")
-                        } else {
-                            echo "✅ Gitleaks Quality Gate Aprobado."
-                        }
-                    }
+                    script { summarize('Semgrep') }
                 }
             }
         }
-        // --- ANÁLISIS DE DEPENDECIAS UNIVERSAL (OWASP SCA) ---
-        // Soporta nativamente Go, JS, Java, C#, Python...
-        stage('📦 OWASP Dependency Check') {
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 4 · GITLEAKS — SECRETOS (historial completo)
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Gitleaks · Secretos') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
-                    REPO_NAME=$(basename -s .git ${REPO_URL})
-                    echo "🚀 Iniciando OWASP SCA Universal..."
-                    docker volume create owasp_db_data || true
-                    CONTAINER_ID=$(docker create \
-                        --name "owasp_check_${BUILD_NUMBER}" \
-                        -v owasp_db_data:/usr/share/dependency-check/data \
-                        owasp/dependency-check:latest \
-                        --scan /tmp/src \
-                        --exclude "/tmp/src/devsecops/**" \
-                        --exclude "/tmp/src/Jenkinsfile" \
-                        --format HTML --format JSON \
-                        --exclude "/tmp/src/.github/workflows/" \
-                        --out /tmp \
-                        --project "${REPO_NAME}" \
-                        --nvdApiKey "${NVD_API_KEY}" \
-                        --nvdMaxRetryCount 10 \
-                        --nvdApiDelay 4000)
-                    docker cp . $CONTAINER_ID:/tmp/src
-                    docker start -a $CONTAINER_ID || true
-                    mkdir -p ./${REPORT_DIR}/dependency-check
-                    docker cp $CONTAINER_ID:/tmp/dependency-check-report.html ./${REPORT_DIR}/dependency-check/ || true
-                    docker cp $CONTAINER_ID:/tmp/dependency-check-report.json ./${REPORT_DIR}/dependency-check/ || true
-                    docker rm -v $CONTAINER_ID
+                        set +e
+                        if [ ! -x tools/gitleaks ]; then
+                            curl -sSL -o gl.tar.gz \
+                              "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+                            tar -xzf gl.tar.gz gitleaks && mv gitleaks tools/ && rm -f gl.tar.gz
+                        fi
+
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Gitleaks"
+                        RAW="${WORKSPACE}/gitleaks-raw.json"
+
+                        # Sin --no-git: escanea el HISTORIAL COMPLETO. Los secretos
+                        # que ya no están en el árbol de trabajo pero siguen en un
+                        # commit se conservan y el reporte los marca como
+                        # "SOLO EN HISTORIAL" — no se descartan.
+                        # --redact evita reimprimir credenciales en claro en el JSON.
+                        "${WORKSPACE}/tools/gitleaks" detect \
+                            --source "${SRC_DIR}" \
+                            --report-format json \
+                            --report-path "${RAW}" \
+                            --redact \
+                            --exit-code 0 2>&1 | tail -10
+
+                        [ -s "${RAW}" ] || echo '[]' > "${RAW}"
+
+                        # Exclusiones institucionales aplicadas al resultado.
+                        "${WORKSPACE}/tools/jq" '[ .[] | select(
+                              ((.File // "") | startswith("devsecops")   | not)
+                          and ((.File // "") != "Jenkinsfile")
+                          and ((.File // "") | startswith(".github/workflows") | not)
+                          and ((.File // "") | contains("node_modules")  | not)
+                          and ((.File // "") | contains("/vendor/")      | not)
+                        ) ]' "${RAW}" > "${OUT}/${REPO_NAME}_Gitleaks_Report.json" \
+                          || cp "${RAW}" "${OUT}/${REPO_NAME}_Gitleaks_Report.json"
+
+                        # SARIF nativo
+                        "${WORKSPACE}/tools/gitleaks" detect \
+                            --source "${SRC_DIR}" \
+                            --report-format sarif \
+                            --report-path "${OUT}/${REPO_NAME}_Gitleaks_Report.sarif" \
+                            --redact --exit-code 0 >/dev/null 2>&1
+                        exit 0
                     '''
                 }
             }
         }
-        stage('🚦 OWASP Quality gate check') {
+
+        stage('Gitleaks · Quality gate') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    script {
-                        def jsonPath = "${REPORT_DIR}/dependency-check/dependency-check-report.json"
-                        def metrics = sh(script: """
-                            if [ -s ${jsonPath} ]; then
-                                ./jq -r '
-                                    def get_score: .cvssv3.baseScore // .cvssv2.score // 0;
-                                    def all_vulns: [.dependencies[]?.vulnerabilities[]?];
-                                    [
-                                        (.dependencies // [] | length),
-                                        ([.dependencies[]? | select(.vulnerabilities != null)] | length),
-                                        (all_vulns | length),
-                                        (all_vulns | map(get_score | select(. >= 9.0)) | length),
-                                        (all_vulns | map(get_score | select(. >= 7.0 and . < 9.0)) | length),
-                                        (all_vulns | map(get_score | select(. >= 4.0 and . < 7.0)) | length),
-                                        (all_vulns | map(get_score | select(. > 0 and . < 4.0)) | length)
-                                    ] | join(" ")' ${jsonPath}
-                            else
-                                echo "0 0 0 0 0 0 0"
-                            fi
-                        """, returnStdout: true).trim()
-                        def values = metrics.split(" ")
-                        def totalDeps  = values[0].toInteger()
-                        def vulnDeps   = values[1].toInteger()
-                        def totalVulns = values[2].toInteger()
-                        def critVulns  = values[3].toInteger()
-                        def highVulns  = values[4].toInteger()
-                        def medVulns   = values[5].toInteger()
-                        def lowVulns   = values[6].toInteger()
-                        echo """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         📦 RESUMEN DE DEPENDENCIAS (OWASP SCA)
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         📦 Dependencias Escaneadas : ${totalDeps}
-         ⚠️  Dependencias Vulnerables: ${vulnDeps}
-         ---------------------------------------
-         🔴 Críticas (≥9.0) : ${critVulns}
-         🟠 Altas    (≥7.0) : ${highVulns}
-         🟡 Medias   (≥4.0) : ${medVulns}
-         🟢 Bajas    (<4.0) : ${lowVulns}
-         ---------------------------------------
-         📋 Total Vulnerabilidades  : ${totalVulns}
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
-                        def vulnsAboveThreshold = critVulns + highVulns + medVulns
-                        if (vulnsAboveThreshold > 0) {
-                            unstable("🚨 OWASP Quality Gate: Se encontraron ${vulnsAboveThreshold} vulnerabilidades con riesgo CVSS >= 4.0 (Medias, Altas o Críticas).")
-                        } else {
-                            echo "✅ OWASP Quality Gate Aprobado."
-                        }
-                    }
+                    script { summarize('Gitleaks') }
                 }
             }
         }
-        // --- 4.5 ANÁLISIS UNIVERSAL CON TRIVY (SCA & OS) ---
-        stage('🚀 Trivy Security Scan') {
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 5 · TRIVY — SCA · SECRETOS · CONFIGURACIÓN
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Trivy · Dependencias y configuración') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
-                        echo "🚀 Iniciando Trivy SCA Universal..."
-                        # 1. Creamos un volumen para la base de datos de Trivy (igual que en OWASP)
-                        # Esto acelera drásticamente los escaneos futuros
-                        docker volume create trivy_db_data || true
-                        # 2. Creamos el contenedor aislado con la imagen oficial
-                        CONTAINER_ID=$(docker create \
-                            --name "trivy_check_${BUILD_NUMBER}" \
+                        set +e
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Trivy"
+                        docker volume create trivy_db_data >/dev/null 2>&1
+
+                        # --scanners vuln,secret,misconfig iguala la cobertura de
+                        # Actions (antes Jenkins usaba solo vuln y era ciego a
+                        # secretos y misconfiguración detectados por Trivy).
+                        run_trivy() {
+                            FORMAT="$1"; OUTFILE="$2"; EXTRA="$3"
+                            docker run --rm \
+                                -v trivy_db_data:/root/.cache/trivy \
+                                -v "${SRC_DIR}:/scan:ro" \
+                                -v "${OUT}:/out" \
+                                "aquasec/trivy:${TRIVY_VERSION}" \
+                                fs /scan \
+                                --scanners vuln,secret,misconfig \
+                                --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN \
+                                --skip-dirs "/scan/devsecops" \
+                                --skip-dirs "/scan/.github" \
+                                --skip-dirs "/scan/node_modules" \
+                                --skip-dirs "/scan/vendor" \
+                                --skip-dirs "/scan/.venv" \
+                                --skip-dirs "/scan/dist" \
+                                --skip-dirs "/scan/build" \
+                                --skip-dirs "/scan/target" \
+                                --skip-files "/scan/Jenkinsfile" \
+                                --format "${FORMAT}" ${EXTRA} \
+                                --output "/out/${OUTFILE}" \
+                                --timeout 15m 2>&1 | tail -5
+                        }
+
+                        run_trivy json  "${REPO_NAME}_Trivy_Report.json"  ""
+                        run_trivy sarif "${REPO_NAME}_Trivy_Report.sarif" ""
+
+                        # HTML nativo con la plantilla oficial de Aqua.
+                        curl -sSL -o "${WORKSPACE}/tools/trivy-html.tpl" \
+                            https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl
+                        docker run --rm \
                             -v trivy_db_data:/root/.cache/trivy \
-                            aquasec/trivy:latest \
-                            fs /tmp/src \
-                            --scanners vuln \
-                            --skip-dirs "/tmp/src/devsecops" \
-                            --skip-dirs "/tmp/src/.github/workflows" \
-                            --skip-files "/tmp/src/Jenkinsfile" \
-                            --format json \
-                            --output /tmp/trivy-report.json)
-                        # 3. Copiamos el código fuente, ejecutamos y extraemos el reporte
-                        docker cp . $CONTAINER_ID:/tmp/src
-                        docker start -a $CONTAINER_ID || true
-                        mkdir -p ./${REPORT_DIR}/security
-                        docker cp $CONTAINER_ID:/tmp/trivy-report.json ./${REPORT_DIR}/security/ || true
-                        docker rm -v $CONTAINER_ID
+                            -v "${SRC_DIR}:/scan:ro" \
+                            -v "${OUT}:/out" \
+                            -v "${WORKSPACE}/tools/trivy-html.tpl:/tpl/html.tpl:ro" \
+                            "aquasec/trivy:${TRIVY_VERSION}" \
+                            fs /scan --scanners vuln,secret,misconfig \
+                            --skip-dirs "/scan/devsecops" --skip-dirs "/scan/.github" \
+                            --skip-dirs "/scan/node_modules" --skip-dirs "/scan/vendor" \
+                            --skip-files "/scan/Jenkinsfile" \
+                            --format template --template "@/tpl/html.tpl" \
+                            --output "/out/${REPO_NAME}_Trivy_Report.html" \
+                            --timeout 15m >/dev/null 2>&1
+
+                        [ -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ] || \
+                            echo '{"Results":[]}' > "${OUT}/${REPO_NAME}_Trivy_Report.json"
+                        exit 0
                     '''
                 }
             }
         }
-        stage('📋 Trivy Quality gate check') {
+
+        stage('Trivy · Quality gate') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    script {
-                        def jsonPath = "${REPORT_DIR}/security/trivy-report.json"
-                        def metrics = sh(script: """
-                            if [ -s ${jsonPath} ]; then
-                                ./jq -r '
-                                    if .Results then 
-                                        [.Results[] | .Vulnerabilities[]?] | 
-                                        {
-                                            CRITICAL: (map(select(.Severity == "CRITICAL")) | length),
-                                            HIGH: (map(select(.Severity == "HIGH")) | length),
-                                            MEDIUM: (map(select(.Severity == "MEDIUM")) | length),
-                                            LOW: (map(select(.Severity == "LOW" or .Severity == "UNKNOWN")) | length)
-                                        } | "\\(.CRITICAL) \\(.HIGH) \\(.MEDIUM) \\(.LOW)"
-                                    else 
-                                        "0 0 0 0" 
-                                    end' ${jsonPath}
-                            else
-                                echo "0 0 0 0"
-                            fi
-                        """, returnStdout: true).trim()
-                        def values = metrics.split(" ")
-                        def critVulns = values[0].toInteger()
-                        def highVulns = values[1].toInteger()
-                        def medVulns  = values[2].toInteger()
-                        def lowVulns  = values[3].toInteger()
-                        def totalVulns = critVulns + highVulns + medVulns + lowVulns
-                        // 3. Print limpio en consola
-                        echo """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         🛡️ RESUMEN DE SEGURIDAD TRIVY
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         🔴 CRÍTICAS : ${critVulns}
-         🟠 ALTAS    : ${highVulns}
-         🟡 MEDIAS   : ${medVulns}
-         🟢 BAJAS    : ${lowVulns}
-         ---------------------------------------
-         📋 TOTAL    : ${totalVulns}
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
-                        def vulnsAboveThreshold = critVulns + highVulns + medVulns
-                        if (vulnsAboveThreshold > 0) {
-                            unstable("🚨 Trivy Quality Gate: Se encontraron ${vulnsAboveThreshold} vulnerabilidades con riesgo Medio, Alto o Crítico.")
-                        } else {
-                            echo "✅ Trivy Quality Gate Aprobado."
-                        }
-                    }
+                    script { summarize('Trivy') }
                 }
             }
         }
-        // --- SEGURIDAD DE INFRAESTRUCTURA AVANZADA (CHECKOV) ---
-        stage('⚙️️ Checkov IaC Scan') {
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 6 · OWASP DEPENDENCY-CHECK — SCA
+        // ═══════════════════════════════════════════════════════════════════
+        stage('OWASP Dependency-Check · SCA') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
-                    echo "⚙️ Ejecutando Checkov en contenedor totalmente aislado..."
-                    # Creamos el contenedor con la imagen oficial de Bridgecrew
-                    CONTAINER_ID=$(docker create -w /workspace bridgecrew/checkov:latest \
-                        --directory /workspace/src \
-                        --skip-path /workspace/src/devsecops \
-                        --skip-path /workspace/src/.github/workflows \
-                        --skip-path /workspace/src/Jenkinsfile \
-                        --output json)
-                    docker cp . $CONTAINER_ID:/workspace/src
-                    # Checkov imprime el JSON en la consola, lo redirigimos a un archivo temporal
-                    docker start -a $CONTAINER_ID > checkov-raw.json || true
-                    mkdir -p ./${REPORT_DIR}/security
-                    # Filtramos la salida cruda para asegurar que guardamos un JSON válido
-                    # (Docker a veces imprime avisos antes del JSON, esto limpia el archivo)
-                    sed -n '/^[{\\[]/,$p' checkov-raw.json > ./${REPORT_DIR}/security/checkov-report.json || true
-                    docker rm -v $CONTAINER_ID
+                        set +e
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Dependency_Check"
+                        docker volume create owasp_db_data >/dev/null 2>&1
+
+                        docker run --rm \
+                            -v owasp_db_data:/usr/share/dependency-check/data \
+                            -v "${SRC_DIR}:/scan:ro" \
+                            -v "${OUT}:/out" \
+                            "owasp/dependency-check:${DC_VERSION}" \
+                            --scan /scan \
+                            --exclude "**/devsecops/**" \
+                            --exclude "**/.github/**" \
+                            --exclude "**/Jenkinsfile" \
+                            --exclude "**/node_modules/**" \
+                            --exclude "**/vendor/**" \
+                            --exclude "**/dist/**" \
+                            --exclude "**/build/**" \
+                            --format HTML --format JSON --format SARIF \
+                            --out /out \
+                            --project "${REPO_NAME}" \
+                            --nvdApiKey "${NVD_API_KEY}" \
+                            --nvdApiDelay 6000 \
+                            --nvdMaxRetryCount 10 \
+                            --disableAssembly \
+                            --failOnCVSS 11 2>&1 | tail -15
+
+                        # Dependency-Check no permite fijar el nombre del archivo.
+                        cd "${OUT}"
+                        [ -f dependency-check-report.json  ] && mv -f dependency-check-report.json  "${REPO_NAME}_Dependency_Check_Report.json"
+                        [ -f dependency-check-report.html  ] && mv -f dependency-check-report.html  "${REPO_NAME}_Dependency_Check_Report.html"
+                        [ -f dependency-check-report.sarif ] && mv -f dependency-check-report.sarif "${REPO_NAME}_Dependency_Check_Report.sarif"
+
+                        [ -s "${REPO_NAME}_Dependency_Check_Report.json" ] || \
+                            echo '{"dependencies":[]}' > "${REPO_NAME}_Dependency_Check_Report.json"
+                        exit 0
                     '''
                 }
             }
         }
-        stage('💡️ Checkov Quality gate check') {
+
+        stage('OWASP Dependency-Check · Quality gate') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    script {
-                        def jsonPath = "${REPORT_DIR}/security/checkov-report.json"
-                        def metrics = sh(script: """
-                            if [ -s ${jsonPath} ]; then
-                                ./jq -r '
-                                    if type=="array" then 
-                                        [.[].summary.failed] | add 
-                                    elif type=="object" and .summary then 
-                                        .summary.failed 
-                                    else 
-                                        0 
-                                    end' ${jsonPath}
-                            else
-                                echo "0"
-                            fi
-                        """, returnStdout: true).trim()
-                        def failedChecks = (metrics == "null" || metrics == "") ? 0 : metrics.toInteger()
-                        echo """━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         📊 RESUMEN DE HALLAZGOS CHECKOV (IaC)
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-         ❌ Controles Fallidos : ${failedChecks}
-         ---------------------------------------
-         💡 Archivo generado   : checkov-report.json
-        ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"""
-                        if (failedChecks > 0) {
-                            unstable("🚨 Checkov Quality Gate: Se encontraron ${failedChecks} configuraciones inseguras de infraestructura.")
-                        } else {
-                            echo "✅ Checkov Quality Gate Aprobado."
-                        }
+                    script { summarize('OWASP Dependency-Check') }
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 7 · KICS — IaC
+        // ═══════════════════════════════════════════════════════════════════
+        stage('KICS · Infraestructura como código') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        set +e
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_KICS"
+
+                        docker run --rm \
+                            -v "${SRC_DIR}:/scan:ro" \
+                            -v "${OUT}:/out" \
+                            "checkmarx/kics:${KICS_VERSION}" \
+                            scan --path /scan \
+                            --exclude-paths "/scan/devsecops,/scan/Jenkinsfile,/scan/.github,/scan/node_modules,/scan/vendor,/scan/dist,/scan/build,/scan/target" \
+                            --report-formats "json,html,sarif" \
+                            --output-path /out \
+                            --output-name "${REPO_NAME}_KICS_Report" \
+                            --ignore-on-exit results 2>&1 | tail -12
+
+                        [ -s "${OUT}/${REPO_NAME}_KICS_Report.json" ] || \
+                            echo '{"queries":[],"severity_counters":{}}' \
+                            > "${OUT}/${REPO_NAME}_KICS_Report.json"
+                        exit 0
+                    '''
+                }
+            }
+        }
+
+        stage('KICS · Quality gate') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    script { summarize('KICS') }
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 8 · CHECKOV — IaC · DOCKERFILE · SECRETOS
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Checkov · Configuración segura') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        set +e
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Checkov"
+
+                        # Sin --framework: se evalúan todos los frameworks que
+                        # Checkov detecte (Dockerfile, Kubernetes, secretos,
+                        # Terraform si existe). El repositorio escaneado puede o
+                        # no traer IaC; Checkov simplemente no reporta lo ausente.
+                        docker run --rm \
+                            -v "${SRC_DIR}:/scan:ro" \
+                            -v "${OUT}:/out" \
+                            "bridgecrew/checkov:${CHECKOV_VERSION}" \
+                            --directory /scan \
+                            --skip-path "devsecops" \
+                            --skip-path ".github" \
+                            --skip-path "Jenkinsfile" \
+                            --skip-path "node_modules" \
+                            --skip-path "vendor" \
+                            --skip-path "dist" \
+                            --skip-path "build" \
+                            --skip-path "target" \
+                            --output json --output sarif \
+                            --output-file-path /out \
+                            --soft-fail 2>&1 | tail -8
+
+                        cd "${OUT}"
+                        [ -f results_json.json  ] && mv -f results_json.json  "${REPO_NAME}_Checkov_Report.json"
+                        [ -f results_sarif.sarif ] && mv -f results_sarif.sarif "${REPO_NAME}_Checkov_Report.sarif"
+
+                        [ -s "${REPO_NAME}_Checkov_Report.json" ] || \
+                            echo '{"results":{"failed_checks":[],"passed_checks":[]},"summary":{}}' \
+                            > "${REPO_NAME}_Checkov_Report.json"
+                        exit 0
+                    '''
+                }
+            }
+        }
+
+        stage('Checkov · Quality gate') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    script { summarize('Checkov') }
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 9 · HADOLINT — DOCKERFILE  [MOTOR NUEVO · paridad con Actions]
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Hadolint · Dockerfile') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        set +e
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Hadolint"
+
+                        if [ ! -x tools/hadolint ]; then
+                            curl -sSL -o tools/hadolint \
+                              "https://github.com/hadolint/hadolint/releases/download/${HADOLINT_VERSION}/hadolint-Linux-x86_64"
+                            chmod +x tools/hadolint
+                        fi
+
+                        cd "${SRC_DIR}"
+                        FILES=$(find . -name "Dockerfile*" \
+                            -not -path "./.git/*" \
+                            -not -path "./devsecops/*" \
+                            -not -path "./.github/*" \
+                            -not -path "./node_modules/*" \
+                            -not -path "./vendor/*" | sort)
+
+                        if [ -z "$FILES" ]; then
+                            echo "Sin Dockerfiles en el repositorio."
+                            echo '[]' > "${OUT}/${REPO_NAME}_Hadolint_Report.json"
+                            echo '{"version":"2.1.0","runs":[]}' > "${OUT}/${REPO_NAME}_Hadolint_Report.sarif"
+                        else
+                            echo "Dockerfiles analizados:"; echo "$FILES"
+                            "${WORKSPACE}/tools/hadolint" --format json  $FILES \
+                                > "${OUT}/${REPO_NAME}_Hadolint_Report.json"  2>/dev/null
+                            "${WORKSPACE}/tools/hadolint" --format sarif $FILES \
+                                > "${OUT}/${REPO_NAME}_Hadolint_Report.sarif" 2>/dev/null
+                            [ -s "${OUT}/${REPO_NAME}_Hadolint_Report.json" ] || \
+                                echo '[]' > "${OUT}/${REPO_NAME}_Hadolint_Report.json"
+                        fi
+                        exit 0
+                    '''
+                }
+            }
+        }
+
+        stage('Hadolint · Quality gate') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    script { summarize('Hadolint') }
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 10 · SONARQUBE
+        // ═══════════════════════════════════════════════════════════════════
+        stage('SonarQube · Análisis') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        set +e
+                        if [ ! -d "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" ]; then
+                            mkdir -p "$HOME/.sonar"
+                            curl -sSL -o /tmp/sonar-scanner.zip \
+                              "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VER}-linux-x64.zip"
+                            unzip -q -o /tmp/sonar-scanner.zip -d "$HOME/.sonar/"
+                            mv "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}-linux-x64" \
+                               "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" 2>/dev/null
+                            rm -f /tmp/sonar-scanner.zip
+                        fi
+                        export PATH="$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}/bin:$PATH"
+
+                        cd "${SRC_DIR}"
+                        # sonar.branch.name evita que este double check sobre main
+                        # pise los resultados que Actions publica desde la rama de
+                        # corrección en el mismo projectKey.
+                        sonar-scanner \
+                            -Dsonar.projectKey="${REPO_NAME}" \
+                            -Dsonar.projectName="${REPO_NAME}" \
+                            -Dsonar.projectVersion="${BUILD_NUMBER}" \
+                            -Dsonar.branch.name="jenkins-${BRANCH_NAME}" \
+                            -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
+                            -Dsonar.token="${SONAR_TOKEN}" \
+                            -Dsonar.sources=. \
+                            -Dsonar.sourceEncoding=UTF-8 \
+                            -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/dist/**,**/build/**,**/target/**,**/*.min.js,**/*.min.css,**/coverage/**" \
+                            -Dsonar.qualitygate.wait=false 2>&1 | tail -20
+                        exit 0
+                    '''
+                }
+            }
+        }
+
+        stage('SonarQube · Consolidación y quality gate') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        set +e
+                        # Espera a que el Compute Engine procese el análisis.
+                        TASK_FILE="${SRC_DIR}/.scannerwork/report-task.txt"
+                        if [ -f "$TASK_FILE" ]; then
+                            TASK_URL=$(grep ceTaskUrl "$TASK_FILE" | cut -d'=' -f2-)
+                            for i in $(seq 1 60); do
+                                STATUS=$(curl -sf -u "${SONAR_TOKEN}:" "$TASK_URL" \
+                                    | "${WORKSPACE}/tools/jq" -r '.task.status' 2>/dev/null)
+                                echo "[$i/60] SonarQube: ${STATUS:-PENDING}"
+                                case "$STATUS" in SUCCESS|FAILED|CANCELED) break ;; esac
+                                sleep 5
+                            done
+                        fi
+
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_SonarQube"
+                        cd "${WORKSPACE}/devsecops_tools"
+                        python3 sonarqube_to_pdf_report.py \
+                            --mode api \
+                            --sonar-url "${SONAR_HOST_URL_LOCAL}" \
+                            --token "${SONAR_TOKEN}" \
+                            --project-key "${REPO_NAME}" \
+                            --json-out "${OUT}/${REPO_NAME}_SonarQube_Report.json" \
+                            --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_SonarQube_Quality_Analysis.pdf" \
+                            --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
+                            --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
+                            --repo-url "${REPO_URL}"
+                        exit 0
+                    '''
+                    script { summarize('SonarQube') }
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 11 · QUALITY GATE CONSOLIDADO (tabla CVSSv3 institucional)
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Quality Gate consolidado') {
+            steps {
+                script {
+                    def status = sh(script: '''
+                        cd "${WORKSPACE}/devsecops_tools"
+                        python3 quality_gate_consolidator.py \
+                            --reports-dir "${WORKSPACE}/${REPORT_DIR}" \
+                            --repo "${REPO_NAME}" \
+                            --branch "${BRANCH_NAME}" \
+                            --build "${BUILD_NUMBER}" \
+                            --commit "${COMMIT_SHA}" \
+                            --repo-url "${REPO_URL}" \
+                            --workdir "${SRC_DIR}" \
+                            --json-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_Quality_Gate.json" \
+                            --fail-on-block
+                    ''', returnStatus: true)
+
+                    if (status != 0) {
+                        unstable('Quality Gate consolidado: se excedieron umbrales CVSSv3 institucionales.')
+                    } else {
+                        echo 'Quality Gate consolidado: APROBADO.'
                     }
                 }
             }
         }
-        // --- SONARQUBE SCAN UNIVERSAL ---
-        stage('🎯 SonarQube Scan') {
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 12 · REPORTES PDF (8 individuales + consolidado)
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Generación de reportes PDF') {
+            steps {
+                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    sh '''
+                        cd "${WORKSPACE}/devsecops_tools"
+                        python3 batch_generate_reports.py \
+                            --reports-dir "${WORKSPACE}/${REPORT_DIR}" \
+                            --repo "${REPO_NAME}" \
+                            --branch "${BRANCH_NAME}" \
+                            --build "${BUILD_NUMBER}" \
+                            --commit "${COMMIT_SHA}" \
+                            --repo-url "${REPO_URL}" \
+                            --workdir "${SRC_DIR}"
+                    '''
+                }
+            }
+        }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // 13 · LIMPIEZA — solo queda el árbol de reportes
+        // ═══════════════════════════════════════════════════════════════════
+        stage('Limpieza de artefactos auxiliares') {
             steps {
                 sh '''
-                    if [ ! -d "$HOME/.sonar/sonar-scanner" ]; then
-                        echo "📥 Descargando Sonar Scanner..."
-                        mkdir -p $HOME/.sonar
-                        curl -sL -o sonar-scanner-cli.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip
-                        unzip -q sonar-scanner-cli.zip
-                        mv sonar-scanner-5.0.1.3006-linux $HOME/.sonar/sonar-scanner
-                        rm sonar-scanner-cli.zip
-                    fi
-                    export PATH="$PATH:$HOME/.sonar/sonar-scanner/bin"
-                    REPO_NAME=$(basename -s .git ${REPO_URL})
-                    sonar-scanner \
-                        -Dsonar.projectKey=${REPO_NAME} \
-                        -Dsonar.projectName="${REPO_NAME}" \
-                        -Dsonar.projectVersion=${BUILD_NUMBER} \
-                        -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
-                        -Dsonar.token="${SONAR_TOKEN}" \
-                        -Dsonar.sources=. \
-                        -Dsonar.exclusions="devsecops/,Jenkinsfile,${REPORT_DIR}/,/.github/workflows/" \
-                        -Dsonar.sourceEncoding=UTF-8
+                    set +e
+                    cd "${WORKSPACE}"
+
+                    # Artefactos intermedios que no forman parte de la entrega.
+                    rm -rf src devsecops_tools tools
+                    rm -f  gitleaks-raw.json checkov-raw.json *.tar.gz *.zip
+                    rm -f  "${REPORT_DIR}"/RESUMEN_ANÁLISIS.html
+                    rm -rf "${REPORT_DIR}"/sonarqube/conf
+                    find "${REPORT_DIR}" -name "*.tmp" -o -name "*.log" -delete 2>/dev/null
+
+                    # Cualquier archivo que no sea json/html/sarif/pdf sobra.
+                    find "${REPORT_DIR}" -type f \
+                        ! -name "*.json" ! -name "*.html" \
+                        ! -name "*.sarif" ! -name "*.pdf" -delete 2>/dev/null
+
+                    find "${REPORT_DIR}" -type d -empty -delete 2>/dev/null
+
+                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+                    echo "  ENTREGABLE FINAL"
+                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+                    find "${REPORT_DIR}" -type f | sort
+                    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+                    exit 0
                 '''
-            }
-        }
-        stage('⏳ SonarQube Quality Gate Check') {
-            steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    sh '''
-                        if [ ! -f ".scannerwork/report-task.txt" ]; then
-                            echo "❌ Error: Archivo report-task.txt no encontrado."
-                            exit 1
-                        fi
-                        TASK_URL=$(grep ceTaskUrl .scannerwork/report-task.txt | cut -d '=' -f 2-)
-                        STATUS="PENDING"
-                        while [ "$STATUS" != "SUCCESS" ] && [ "$STATUS" != "FAILED" ] && [ "$STATUS" != "CANCELED" ]; do
-                            sleep 5
-                            RESPONSE=$(curl -s -u "${SONAR_TOKEN}:" "$TASK_URL")
-                            STATUS=$(echo $RESPONSE | ./jq -r '.task.status')
-                        done
-                        ANALYSIS_ID=$(curl -s -u "${SONAR_TOKEN}:" "$TASK_URL" | ./jq -r '.task.analysisId')
-                        QG_URL="${SONAR_HOST_URL_LOCAL}/api/qualitygates/project_status?analysisId=${ANALYSIS_ID}"
-                        QG_STATUS=$(curl -s -u "${SONAR_TOKEN}:" "$QG_URL" | ./jq -r '.projectStatus.status')
-                        echo "📊 Estado Final SonarQube: $QG_STATUS"
-                        if [ "$QG_STATUS" != "OK" ]; then
-                            exit 1
-                        fi
-                    '''
-                }
-            }
-        }
-        // ==============================================================================
-        // 4. REPORTING FINAL (CENTRALIZADO)
-        // ==============================================================================
-        stage('🗂 Generación de Reportes PDF') {
-            steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    dir('devsecops_tools') {
-                        script {
-                            echo "📥 Descargando repositorio central de scripts DevSecOps..."
-                            git branch: 'main', credentialsId: params.GIT_CREDENTIALS, url: params.SCRIPTS_REPO_URL
-                        }
-                    }
-                    sh '''
-                        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-                        echo " ORQUESTANDO REPORTES PDF (HERRAMIENTAS CENTRALIZADAS)"
-                        echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-                        python3 -m pip install reportlab Pillow --quiet --break-system-packages
-                        # Damos permisos a todos los scripts recién descargados
-                        chmod +x devsecops_tools/*.py
-                        cd devsecops_tools/
-                        REPO_NAME=$(basename -s .git ${REPO_URL})
-                        # 1. Ejecutamos el orquestador actual (para Trivy, KICS, OWASP, Sonar, Gitleaks)
-                        python3 batch_generate_reports.py "../${REPORT_DIR}" "${SONAR_HOST_URL_LOCAL}" "${SONAR_TOKEN}" "${REPO_NAME}" || true
-                        # 2. 🚀 NUEVO: Ejecutamos el generador de PDF de Checkov
-                        echo "📄 Generando PDF de Checkov..."
-                        if [ -s "../${REPORT_DIR}/security/checkov-report.json" ]; then
-                            python3 checkov_to_pdf_report.py \
-                                "../${REPORT_DIR}/security/checkov-report.json" \
-                                "../${REPORT_DIR}/security/Checkov_Analisis_IaC.pdf" \
-                                "Logo_Simon_Ultimo.png" || true
-                        else
-                            echo "⊘ Checkov: JSON no encontrado o vacío, omitiendo PDF."
-                        fi
-                        cd ../
-                    '''
-                }
-            }
-        }
-        stage('📄 Generar docx hallazgos de SonarQube') {
-            steps {
-                catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
-                    sh '''
-                        REPO_NAME=$(basename -s .git ${REPO_URL})
-                        if [ ! -d "jdk-21" ]; then
-                            echo "📥 Descargando Java 21 para compatibilidad con CNES..."
-                            curl -sL -o openjdk21.tar.gz https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.2%2B13/OpenJDK21U-jdk_x64_linux_hotspot_21.0.2_13.tar.gz
-                            mkdir -p jdk-21
-                            tar -xzf openjdk21.tar.gz -C jdk-21 --strip-components=1
-                            rm openjdk21.tar.gz
-                        fi
-                        JAVA_21_BIN="$(pwd)/jdk-21/bin/java"
-                        echo "📥 Descargando CNES Report v5.0.3..."
-                        if [ ! -f "cnes-report.jar" ]; then
-                            curl -sL -o cnes-report.jar https://github.com/cnescatlab/sonar-cnes-report/releases/download/5.0.3/sonar-cnes-report-5.0.3.jar
-                        fi
-                        echo "⚙️ Generando reporte PDF con Java 21..."
-                        $JAVA_21_BIN -jar cnes-report.jar \
-                            -s ${SONAR_HOST_URL_LOCAL} \
-                            -t ${SONAR_TOKEN} \
-                            -p ${REPO_NAME} \
-                            -o "${REPORT_DIR}/sonarqube" \
-                            -f pdf
-                    '''
-                }
             }
         }
     }
+
     post {
         always {
-            archiveArtifacts artifacts: "${REPORT_DIR}/**/*", allowEmptyArchive: true
+            // env.REPORT_DIR explícito: en post{} la variable puede no estar en
+            // el binding de Groovy si el pipeline abortó antes del primer stage.
+            script {
+                def dir = env.REPORT_DIR ?: '*_Cybersecurity_Reports'
+                archiveArtifacts artifacts: "${dir}/**/*",
+                                 allowEmptyArchive: true,
+                                 fingerprint: false
+            }
+        }
+        success {
+            echo "Análisis completado — ${env.REPO_NAME} · rama ${params.BRANCH_NAME} · build #${env.BUILD_NUMBER}"
+        }
+        unstable {
+            echo "Análisis completado CON HALLAZGOS que exceden los umbrales institucionales."
         }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// FUNCIÓN AUXILIAR — resumen de hallazgos por motor en el log
+//
+// Cada motor imprime el mismo formato de resumen tras su escaneo, usando el
+// mismo parser que alimenta los PDF y el Quality Gate: los números del log, del
+// PDF y del veredicto final provienen siempre de la misma fuente.
+// ═══════════════════════════════════════════════════════════════════════════════
+void summarize(String toolName) {
+    sh """
+        set +e
+        cd "\${WORKSPACE}/devsecops_tools"
+        python3 - <<'PYEOF'
+import os, sys
+sys.path.insert(0, os.getcwd())
+from sm_findings_loader import load_all
+from sm_report_style import SEV_LABEL_ES, SEV_ORDER
+
+base   = os.path.join(os.environ['WORKSPACE'], os.environ['REPORT_DIR'])
+repo   = os.environ['REPO_NAME']
+target = "${toolName}"
+
+results = load_all(
+    base, repo,
+    branch_name=os.environ.get('BRANCH_NAME', ''),
+    build_number=os.environ.get('BUILD_NUMBER', '0'),
+    commit_sha=os.environ.get('COMMIT_SHA', ''),
+    workdir=os.path.join(os.environ['WORKSPACE'], 'src'),
+)
+entry = next((r for r in results if r['tool'] == target), None)
+
+bar = '=' * 66
+print()
+print(bar)
+print(f"  RESUMEN DE HALLAZGOS — {target}")
+print(bar)
+if entry is None:
+    print("  Herramienta no registrada en el cargador.")
+elif entry['error']:
+    print(f"  NO EVALUADO: {entry['error']}")
+    print("  La ausencia de hallazgos NO equivale a ausencia de riesgo.")
+else:
+    c = entry['counts']
+    for sev in SEV_ORDER:
+        if c[sev]:
+            print(f"  {SEV_LABEL_ES[sev]:<16} {c[sev]:>5}")
+    print(f"  {'TOTAL':<16} {entry['total']:>5}")
+    if entry['total']:
+        print('-' * 66)
+        print("  Principales hallazgos:")
+        ordered = sorted(entry['findings'],
+                         key=lambda f: SEV_ORDER.index(
+                             __import__('sm_report_style').normalize_severity(
+                                 f.get('severity'))))
+        for f in ordered[:10]:
+            sev = __import__('sm_report_style').normalize_severity(f.get('severity'))
+            print(f"    [{SEV_LABEL_ES[sev]:<12}] {str(f.get('rule',''))[:46]:<46} "
+                  f"{str(f.get('location',''))[:40]}")
+        if entry['total'] > 10:
+            print(f"    ... y {entry['total'] - 10} hallazgo(s) más en el reporte completo.")
+    else:
+        print("  Sin hallazgos.")
+print(bar)
+print()
+PYEOF
+        exit 0
+    """
 }

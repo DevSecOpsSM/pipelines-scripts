@@ -1,321 +1,411 @@
 #!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 """
-Script para convertir resultados de la API de SonarQube a PDF estructurado institucional
-Uso: python3 sonarqube_to_pdf_report.py <url> <token> <project_key> <output_pdf> [logo_path]
+sonarqube_to_pdf_report.py — SonarQube (calidad y seguridad del código) → PDF institucional
+
+Doble función:
+
+  1) Consolida en UN solo JSON la información que SonarQube expone en cuatro
+     endpoints distintos de su API REST (métricas, issues, hotspots y quality
+     gate). SonarQube no publica un export único ni formato SARIF, por lo que
+     este paso construye el artefacto `{REPO}_SonarQube_Report.json`.
+
+  2) Genera el PDF institucional a partir de ese JSON consolidado.
+
+Uso (modo API — descarga y genera ambos artefactos):
+    python3 sonarqube_to_pdf_report.py --mode api
+        --sonar-url URL --token TOKEN --project-key CLAVE
+        --json-out RUTA.json --pdf-out RUTA.pdf
+        --repo NOMBRE --branch RAMA --build N [--commit SHA] [--repo-url URL]
+
+Uso (modo archivo — solo genera el PDF desde un JSON ya consolidado):
+    python3 sonarqube_to_pdf_report.py --mode file
+        --json-in RUTA.json --pdf-out RUTA.pdf
+        --repo NOMBRE --branch RAMA --build N
 """
 
-import json
-import sys
-import os
-import html
-import urllib.request
+import argparse
 import base64
-from datetime import datetime
-from reportlab.lib.pagesizes import letter
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.units import inch, cm
-from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY
-from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from collections import defaultdict
+
+from sm_report_style import SMReportBase
+
+METRIC_KEYS = (
+    "bugs,vulnerabilities,code_smells,security_hotspots,coverage,"
+    "duplicated_lines_density,ncloc,sqale_index,sqale_rating,reliability_rating,"
+    "security_rating,alert_status,tests,test_success_density,lines,files,complexity,"
+    "cognitive_complexity"
 )
-from reportlab.lib import colors
 
-class SonarQubeReportGenerator:
-    def __init__(self, sonar_url, sonar_token, project_key, pdf_output_path, logo_filename="Logo_Simon_Ultimo.png"):
-        self.sonar_url = sonar_url.rstrip('/')
-        self.sonar_token = sonar_token
-        self.project_key = project_key
-        self.pdf_output_path = pdf_output_path
-        
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        self.logo_path = os.path.join(script_dir, logo_filename)
-        
-        self.test_type = "DevSecOps-Sonar"  
-        self.metrics = {}
-        self.issues = []
-        self.stats = {}
-        
-        self.styles = getSampleStyleSheet()
-        self._setup_custom_styles()
+METRIC_LABELS = {
+    "alert_status": "Estado del Quality Gate",
+    "bugs": "Bugs",
+    "vulnerabilities": "Vulnerabilidades",
+    "security_hotspots": "Security Hotspots",
+    "code_smells": "Code Smells",
+    "sqale_index": "Deuda técnica (minutos)",
+    "coverage": "Cobertura de pruebas (%)",
+    "duplicated_lines_density": "Líneas duplicadas (%)",
+    "ncloc": "Líneas de código",
+    "lines": "Líneas totales",
+    "files": "Archivos analizados",
+    "complexity": "Complejidad ciclomática",
+    "cognitive_complexity": "Complejidad cognitiva",
+    "reliability_rating": "Calificación de fiabilidad",
+    "security_rating": "Calificación de seguridad",
+    "sqale_rating": "Calificación de mantenibilidad",
+    "tests": "Pruebas ejecutadas",
+    "test_success_density": "Éxito de pruebas (%)",
+}
 
-    def _setup_custom_styles(self):
-        self.styles.add(ParagraphStyle(
-            name='CustomTitle',
-            parent=self.styles['Heading1'],
-            fontSize=24,
-            textColor=colors.HexColor('#1a1a1a'),
-            spaceAfter=30,
-            alignment=TA_CENTER,
-            fontName='Helvetica-Bold'
-        ))
-        
-        self.styles.add(ParagraphStyle(
-            name='CustomHeading2',
-            parent=self.styles['Heading2'],
-            fontSize=14,
-            textColor=colors.HexColor('#2c3e50'),
-            spaceAfter=12,
-            spaceBefore=12,
-            fontName='Helvetica-Bold',
-            borderColor=colors.HexColor('#00e5bd'), 
-            borderWidth=2,
-            borderPadding=8,
-            borderRadius=3
-        ))
-        
-        self.styles.add(ParagraphStyle(
-            name='BodyJustified',
-            parent=self.styles['BodyText'],
-            alignment=TA_JUSTIFY,
-            fontSize=10,
-            leading=12,
-            textColor=colors.HexColor('#2c3e50')
-        ))
+RATING_LETTER = {"1.0": "A", "2.0": "B", "3.0": "C", "4.0": "D", "5.0": "E"}
 
-    def draw_header(self, canvas, doc):
-        """Dibuja el encabezado institucional en cada página"""
-        canvas.saveState()
-        width, height = letter
-        
-        if os.path.exists(self.logo_path):
-            canvas.drawImage(self.logo_path, 40, height - 70, width=140, height=40, preserveAspectRatio=True, mask='auto')
-        else:
-            print(f"⚠️ ADVERTENCIA: No se encontró el logo en la ruta: {self.logo_path}")
-            
-        data = [
-            ['Código:', self.test_type],
-            ['Vigente desde:', datetime.now().strftime('%d/%m/%Y')],
-            ['Clasificación:', 'Confidencial']
-        ]
-        
-        t = Table(data, colWidths=[80, 100])
-        t.setStyle(TableStyle([
-            ('FONTNAME', (0,0), (0,-1), 'Helvetica-Bold'),
-            ('FONTNAME', (1,0), (1,-1), 'Helvetica'),
-            ('SIZE', (0,0), (-1,-1), 9),
-            ('TEXTCOLOR', (0,0), (-1,-1), colors.HexColor('#333333')),
-            ('ALIGN', (0,0), (-1,-1), 'LEFT'),
-            ('BOTTOMPADDING', (0,0), (-1,-1), 2),
-            ('TOPPADDING', (0,0), (-1,-1), 2),
-        ]))
-        
-        t.wrapOn(canvas, width, height)
-        t.drawOn(canvas, width - 220, height - 65)
-        
-        canvas.setStrokeColor(colors.HexColor('#00e5bd'))
-        canvas.setLineWidth(1.5)
-        canvas.line(40, height - 80, width - 40, height - 80)
-        
-        canvas.setFont('Helvetica', 8)
-        canvas.setFillColor(colors.gray)
-        canvas.drawCentredString(width / 2.0, 30, f"Página {canvas.getPageNumber()}")
-        
-        canvas.restoreState()
 
-    def _make_api_request(self, endpoint):
-        """Helper para consultas a la API de SonarQube"""
-        url = f"{self.sonar_url}{endpoint}"
-        auth = base64.b64encode(f"{self.sonar_token}:".encode('utf-8')).decode('utf-8')
-        req = urllib.request.Request(url)
-        req.add_header("Authorization", f"Basic {auth}")
-        try:
-            with urllib.request.urlopen(req) as response:
-                return json.loads(response.read().decode('utf-8'))
-        except Exception as e:
-            print(f"✗ Error API SonarQube ({endpoint}): {e}")
-            return None
+# ════════════════════════════════════════════════════════════════════════════
+# DESCARGA DESDE LA API
+# ════════════════════════════════════════════════════════════════════════════
 
-    def fetch_data(self):
-            """Obtener datos reales desde el servidor de SonarQube con paginación ilimitada"""
-            print(f"📡 Conectando a SonarQube en {self.sonar_url}...")
-            
-            metrics_keys = "alert_status,bugs,vulnerabilities,security_hotspots,code_smells,sqale_index"
-            metrics_ep = f"/api/measures/component?component={self.project_key}&metricKeys={metrics_keys}"
-            m_data = self._make_api_request(metrics_ep)
-            
-            if m_data and 'component' in m_data:
-                for measure in m_data['component'].get('measures', []):
-                    self.metrics[measure['metric']] = measure.get('value', '0')
+def _api_get(sonar_url, token, path, default):
+    """GET autenticado contra la API de SonarQube; nunca lanza excepción."""
+    url = f"{sonar_url.rstrip('/')}/api/{path}"
+    auth = base64.b64encode(f"{token}:".encode()).decode()
+    request = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.loads(response.read().decode("utf-8", errors="replace"))
+    except Exception as exc:
+        print(f"[SonarQube] No se pudo consultar {path}: {exc}")
+        return default
 
-            print("📥 Descargando todos los hallazgos (issues)...")
-            self.issues = []
-            page_index = 1
-            page_size = 500
-            
-            while True:
-                issues_ep = f"/api/issues/search?componentKeys={self.project_key}&resolved=false&ps={page_size}&p={page_index}&s=SEVERITY&asc=false"
-                i_data = self._make_api_request(issues_ep)
-                
-                if not i_data or 'issues' not in i_data:
-                    break
-                    
-                batch_issues = i_data['issues']
-                self.issues.extend(batch_issues)
-                
-                if len(batch_issues) < page_size:
-                    break
-                    
-                page_index += 1
 
-            # ====================================================================
-            # 3. NUEVO: Descargar Security Hotspots (Ruta API diferente)
-            # ====================================================================
-            print("📥 Descargando Security Hotspots...")
-            page_index = 1
-            
-            while True:
-                hotspots_ep = f"/api/hotspots/search?projectKey={self.project_key}&status=TO_REVIEW&ps={page_size}&p={page_index}"
-                h_data = self._make_api_request(hotspots_ep)
-                
-                if not h_data or 'hotspots' not in h_data:
-                    break
-                    
-                batch_hotspots = h_data['hotspots']
-                
-                for hotspot in batch_hotspots:
-                    prob = hotspot.get('vulnerabilityProbability', 'UNKNOWN').upper()
-                    self.issues.append({
-                        'severity': prob, 
-                        'type': 'SECURITY_HOTSPOT',
-                        'component': hotspot.get('component', ''),
-                        'message': hotspot.get('message', 'Revisión de seguridad requerida'),
-                        'line': hotspot.get('line', 'N/A')
-                    })
-                    
-                if len(batch_hotspots) < page_size:
-                    break
-                    
-                page_index += 1
-                
-            print(f"✓ Datos recuperados: {len(self.issues)} problemas detectados en total (Issues + Hotspots)")
+def fetch_consolidated(sonar_url, token, project_key):
+    """Une los cuatro endpoints de SonarQube en un único documento JSON."""
+    measures = _api_get(
+        sonar_url, token,
+        f"measures/component?component={project_key}&metricKeys={METRIC_KEYS}",
+        {"component": {"measures": []}},
+    )
 
-    def create_executive_summary(self):
-        """Crear resumen ejecutivo"""
-        elements = []
-        elements.append(Paragraph("RESUMEN EJECUTIVO DE CALIDAD", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.2*inch))
-        
-        status = self.metrics.get('alert_status', 'UNKNOWN')
-        status_color = '#27ae60' if status == 'OK' else '#c0392b'
-        
-        display_status = "APROBADO" if status == 'OK' else "FALLIDO"
-        
-        debt_mins = int(self.metrics.get('sqale_index', 0))
-        debt_str = f"{debt_mins // 60}h {debt_mins % 60}min" if debt_mins > 0 else "0min"
+    issues = []
+    page = 1
+    while page <= 20:  # tope de seguridad: 20 páginas × 500 = 10.000 issues
+        payload = _api_get(
+            sonar_url, token,
+            f"issues/search?componentKeys={project_key}"
+            f"&types=BUG,VULNERABILITY,CODE_SMELL&ps=500&p={page}"
+            f"&s=SEVERITY&asc=false&additionalFields=_all",
+            {"issues": []},
+        )
+        batch = payload.get("issues", []) or []
+        issues.extend(batch)
+        if len(batch) < 500:
+            break
+        page += 1
 
-        summary_text = f"""
-        <b>Proyecto Analizado:</b> {self.project_key}<br/>
-        <b>Estado del Quality Gate:</b> <font color='{status_color}'><b>{display_status}</b></font><br/>
-        <b>Deuda Técnica Estimada:</b> {debt_str}<br/>
-        <br/>
-        <b>Métricas de Salud del Código:</b><br/>
-        • <font color='#e74c3c'><b>Bugs:</b></font> {self.metrics.get('bugs', 0)} hallazgos<br/>
-        • <font color='#c0392b'><b>Vulnerabilidades:</b></font> {self.metrics.get('vulnerabilities', 0)} hallazgos<br/>
-        • <font color='#f39c12'><b>Security Hotspots:</b></font> {self.metrics.get('security_hotspots', 0)} revisiones pendientes<br/>
-        • <font color='#3498db'><b>Code Smells:</b></font> {self.metrics.get('code_smells', 0)} problemas de mantenibilidad<br/>
-        """
-        elements.append(Paragraph(summary_text, self.styles['BodyJustified']))
-        
-        elements.append(Spacer(1, 0.3*inch))
-        elements.append(Paragraph("ACCIONES RECOMENDADAS", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.1*inch))
-        
-        if status != 'OK':
-            rec = "<b>⚠️ Acción Urgente:</b> El proyecto no ha superado el Quality Gate. Se debe priorizar la corrección de Vulnerabilidades y Bugs antes del siguiente paso a producción."
-        else:
-            rec = "<b>✅ Mantener Calidad:</b> El proyecto cumple los estándares actuales. Se recomienda abordar paulatinamente los Code Smells para reducir la deuda técnica a largo plazo."
-            
-        elements.append(Paragraph(rec, self.styles['BodyJustified']))
-        return elements
+    hotspots = _api_get(
+        sonar_url, token,
+        f"hotspots/search?projectKey={project_key}&ps=500",
+        {"hotspots": []},
+    )
+    quality_gate = _api_get(
+        sonar_url, token,
+        f"qualitygates/project_status?projectKey={project_key}",
+        {},
+    )
 
-    def create_issues_section(self):
-        """Listado detallado de hallazgos de SonarQube"""
-        elements = []
-        if not self.issues:
-            return elements
+    return {
+        "projectKey": project_key,
+        "sonarUrl": sonar_url,
+        "measures": measures,
+        "issues": issues,
+        "hotspots": hotspots.get("hotspots", []) or [],
+        "qualityGate": quality_gate,
+    }
 
-        elements.append(PageBreak())
-        elements.append(Paragraph("DETALLE DE HALLAZGOS PRIORITARIOS", self.styles['CustomHeading2']))
-        elements.append(Spacer(1, 0.2*inch))
 
-        for idx, issue in enumerate(self.issues, 1):
-            severity = issue.get('severity', 'UNKNOWN')
-            type_issue = issue.get('type', 'ISSUE')
-            component = issue.get('component', '').split(':')[-1]
-            msg = html.escape(issue.get('message', 'Sin descripción'))
-            
-            type_color = '#c0392b' if type_issue == 'VULNERABILITY' else '#2c3e50'
+# ════════════════════════════════════════════════════════════════════════════
+# GENERADOR PDF
+# ════════════════════════════════════════════════════════════════════════════
 
-            elements.append(Paragraph(
-                f"<b>{idx}. <font color='{type_color}'>{type_issue}</font> - {severity}</b>", 
-                self.styles['Heading3']
-            ))
-            
-            details = f"""
-            <b>Archivo:</b> {component}<br/>
-            <b>Mensaje:</b> {msg}<br/>
-            <b>Línea:</b> {issue.get('line', 'N/A')}<br/>
-            """
-            elements.append(Paragraph(details, self.styles['BodyText']))
-            elements.append(Spacer(1, 0.15*inch))
-            
-        return elements
+class SonarQubeReport(SMReportBase):
 
-    def generate_pdf(self):
-        """Generar el documento final"""
-        try:
-            self.fetch_data()
-            
-            doc = SimpleDocTemplate(
-                self.pdf_output_path,
-                pagesize=letter,
-                topMargin=100,    
-                bottomMargin=50,  
-                rightMargin=40,
-                leftMargin=40,
-                title=f"Reporte SonarQube - {self.project_key}"
+    TOOL_KEY = "SONARQUBE"
+    TOOL_NAME = "SonarQube"
+    TOOL_CATEGORY = "Calidad y seguridad del código"
+    TOOL_DESCRIPTION = (
+        "Evalúa el código fuente en cuanto a vulnerabilidades, bugs, security hotspots, "
+        "mantenibilidad y deuda técnica, aplicando el Quality Gate definido en la "
+        "instancia corporativa de SonarQube."
+    )
+
+    SUMMARY_COL_RATIOS = (0.09, 0.13, 0.26, 0.14, 0.38)
+
+    def load(self):
+        data = self.read_json()
+        if data is None:
+            return
+        self.raw = data
+
+        self.project_key = data.get("projectKey", "")
+        self.sonar_url = data.get("sonarUrl", "")
+
+        # ── Métricas ────────────────────────────────────────────────────────
+        self.measures = {}
+        for measure in (
+            (data.get("measures", {}) or {}).get("component", {}) or {}
+        ).get("measures", []) or []:
+            self.measures[measure.get("metric", "")] = measure.get("value", "")
+
+        # ── Quality Gate ────────────────────────────────────────────────────
+        self.qg_status = (
+            (data.get("qualityGate", {}) or {}).get("projectStatus", {}) or {}
+        ).get("status", "DESCONOCIDO")
+
+        by_type = defaultdict(int)
+        by_file = defaultdict(int)
+        by_rule = defaultdict(int)
+
+        # ── Issues (bugs, vulnerabilidades, code smells) ────────────────────
+        for issue in data.get("issues", []) or []:
+            component = issue.get("component", "")
+            file_path = component.split(":", 1)[-1] if ":" in component else component
+            line = issue.get("line", "N/D")
+            issue_type = issue.get("type", "")
+
+            text_range = issue.get("textRange", {}) or {}
+            line_display = str(line)
+            if text_range.get("startLine") and text_range.get("endLine"):
+                if text_range["startLine"] != text_range["endLine"]:
+                    line_display = f"{text_range['startLine']}-{text_range['endLine']}"
+
+            flows = []
+            for flow in issue.get("flows", []) or []:
+                for location in flow.get("locations", []) or []:
+                    msg = location.get("msg", "")
+                    loc_component = (location.get("component", "") or "").split(":")[-1]
+                    loc_line = (location.get("textRange", {}) or {}).get("startLine", "")
+                    if msg:
+                        flows.append(f"{loc_component}:{loc_line} — {msg}")
+
+            rule = issue.get("rule", "")
+            rule_url = (
+                f"{self.sonar_url}/coding_rules?open={rule}&rule_key={rule}"
+                if self.sonar_url and rule else ""
             )
-            
-            elements = []
-            
-            
-            elements.append(Spacer(1, 1*inch))
-            elements.append(Paragraph("REPORTE DE CALIDAD Y ESTATISMO", self.styles['CustomTitle']))
-            elements.append(Paragraph("Análisis SAST con SonarQube", self.styles['Heading2']))
-            elements.append(Spacer(1, 0.5*inch))
-            
-            elements.append(Paragraph("TABLA DE CONTENIDOS", self.styles['CustomHeading2']))
-            elements.append(Spacer(1, 0.2*inch))
-            elements.append(Paragraph("1. Resumen Ejecutivo", self.styles['Normal']))
-            
-            if self.issues:
-                elements.append(Paragraph("2. Detalle de Hallazgos Prioritarios", self.styles['Normal']))
-            
-            elements.append(PageBreak())
-            
-            elements.extend(self.create_executive_summary())
-            elements.extend(self.create_issues_section())
-            
-            doc.build(elements, onFirstPage=self.draw_header, onLaterPages=self.draw_header)
-            print(f"✓ PDF de SonarQube generado exitosamente: {self.pdf_output_path}")
-            
-        except Exception as e:
-            print(f"✗ Error al generar PDF SonarQube: {str(e)}")
-            sys.exit(1)
+
+            self.findings.append({
+                "severity": issue.get("severity", "INFO"),
+                "kind": {
+                    "BUG": "Bug",
+                    "VULNERABILITY": "Vulnerabilidad",
+                    "CODE_SMELL": "Code Smell",
+                }.get(issue_type, issue_type or "Issue"),
+                "rule": rule,
+                "location": f"{file_path}:{line_display}",
+                "file": file_path,
+                "line": line_display,
+                "description": issue.get("message", "Sin descripción"),
+                "status": issue.get("status", ""),
+                "resolution": issue.get("resolution", ""),
+                "effort": issue.get("effort", "") or issue.get("debt", ""),
+                "author": issue.get("author", ""),
+                "date": issue.get("creationDate", ""),
+                "tags": ", ".join(issue.get("tags", []) or []),
+                "flows": "\n".join(flows),
+                "references": rule_url,
+                "impacts": ", ".join(
+                    f"{i.get('softwareQuality', '')}: {i.get('severity', '')}"
+                    for i in (issue.get("impacts", []) or [])
+                ),
+            })
+
+            by_type[self.findings[-1]["kind"]] += 1
+            by_file[file_path] += 1
+            if rule:
+                by_rule[rule] += 1
+
+        # ── Security Hotspots ───────────────────────────────────────────────
+        for hotspot in data.get("hotspots", []) or []:
+            component = hotspot.get("component", "")
+            file_path = component.split(":", 1)[-1] if ":" in component else component
+
+            self.findings.append({
+                "severity": hotspot.get("vulnerabilityProbability", "MEDIUM"),
+                "kind": "Security Hotspot",
+                "rule": hotspot.get("ruleKey", ""),
+                "location": f"{file_path}:{hotspot.get('line', 'N/D')}",
+                "file": file_path,
+                "line": hotspot.get("line", ""),
+                "description": hotspot.get("message", "Hotspot de seguridad"),
+                "category": hotspot.get("securityCategory", ""),
+                "status": hotspot.get("status", ""),
+                "resolution": hotspot.get("resolution", ""),
+                "author": hotspot.get("author", ""),
+                "date": hotspot.get("creationDate", ""),
+                "references": (
+                    f"{self.sonar_url}/security_hotspots?id={self.project_key}"
+                    f"&hotspots={hotspot.get('key', '')}" if self.sonar_url else ""
+                ),
+            })
+            by_type["Security Hotspot"] += 1
+            by_file[file_path] += 1
+
+        self.extra_stats = {
+            "Hallazgos por tipo": dict(by_type),
+            "Hallazgos por archivo": dict(by_file),
+            "Hallazgos por regla": dict(by_rule),
+        }
+
+    def _metrics_table(self):
+        rows = [self._head_cells(["Métrica", "Valor"])]
+        for metric, label in METRIC_LABELS.items():
+            if metric not in self.measures:
+                continue
+            value = self.measures[metric]
+            if metric.endswith("_rating"):
+                value = RATING_LETTER.get(str(value), value)
+            elif metric == "sqale_index":
+                try:
+                    minutes = int(float(value))
+                    value = f"{minutes} min ({minutes // 60} h {minutes % 60} min)"
+                except (TypeError, ValueError):
+                    pass
+            rows.append([self.cell(label), self.cell(value)])
+
+        rows.append([
+            self.cell("Estado del Quality Gate (consultado)"),
+            self.cell(self.qg_status),
+        ])
+        from reportlab.lib.units import inch as _inch
+        table = __import__("reportlab.platypus", fromlist=["Table"]).Table(
+            rows, colWidths=[3.6 * _inch, 2.9 * _inch], repeatRows=1,
+        )
+        table.setStyle(self._table_style())
+        return table
+
+    def severity_section(self):
+        elements = super().severity_section()
+        from reportlab.platypus import Paragraph
+        elements.append(Paragraph("Métricas de la instancia SonarQube", self.styles["SMH2"]))
+        elements.append(self._metrics_table())
+        return elements
+
+    def executive_summary(self, extra_paragraphs=None):
+        extra = []
+        if getattr(self, "qg_status", ""):
+            estado = {
+                "OK": "APROBADO", "ERROR": "FALLIDO", "WARN": "CON ADVERTENCIAS",
+            }.get(self.qg_status, self.qg_status)
+            extra.append(
+                f"<b>Quality Gate de SonarQube:</b> {estado}. Este veredicto proviene "
+                f"de la instancia corporativa de SonarQube y es independiente de los "
+                f"umbrales CVSSv3 del pipeline DevSecOps."
+            )
+        debt = self.measures.get("sqale_index") if hasattr(self, "measures") else None
+        if debt:
+            try:
+                minutes = int(float(debt))
+                extra.append(
+                    f"<b>Deuda técnica estimada:</b> {minutes} minutos "
+                    f"({minutes // 60} horas y {minutes % 60} minutos) de esfuerzo de "
+                    f"remediación según el modelo SQALE de SonarQube."
+                )
+            except (TypeError, ValueError):
+                pass
+        return super().executive_summary(extra_paragraphs=extra)
+
+    def findings_columns(self):
+        return ["Sev.", "Tipo", "Archivo:Línea", "Regla", "Descripción"]
+
+    def finding_row(self, finding):
+        return [
+            self.sev_cell(finding.get("severity")),
+            self.cell(finding.get("kind", "")),
+            self.cell(finding.get("location", ""), mono=True),
+            self.cell(finding.get("rule", "")),
+            self.cell(finding.get("description", "")),
+        ]
+
+    def finding_detail_blocks(self, finding):
+        blocks = [
+            ("Severidad", finding.get("severity", ""), False),
+            ("Tipo", finding.get("kind", ""), False),
+            ("Regla", finding.get("rule", ""), True),
+            ("Archivo", finding.get("file", ""), True),
+            ("Línea", finding.get("line", ""), False),
+            ("Descripción", finding.get("description", ""), False),
+        ]
+        for key, label, mono in [
+            ("category", "Categoría de seguridad", False),
+            ("impacts", "Impactos por calidad de software", False),
+            ("effort", "Esfuerzo estimado", False),
+            ("status", "Estado", False),
+            ("resolution", "Resolución", False),
+            ("author", "Autor", False),
+            ("date", "Fecha de creación", False),
+            ("tags", "Etiquetas", False),
+            ("flows", "Flujo de ejecución asociado", True),
+            ("references", "Enlace en SonarQube", False),
+        ]:
+            if finding.get(key):
+                blocks.append((label, finding[key], mono))
+        return blocks
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# CLI
+# ════════════════════════════════════════════════════════════════════════════
 
 def main():
-    if len(sys.argv) < 5:
-        print("Uso: python3 sonarqube_to_pdf_report.py <url> <token> <project_key> <output_pdf>")
-        sys.exit(1)
-        
-    sonar_url = sys.argv[1]
-    sonar_token = sys.argv[2]
-    project_key = sys.argv[3]
-    output_pdf = sys.argv[4]
-    logo = sys.argv[5] if len(sys.argv) > 5 else "Logo_Simon_Ultimo.png"
-    
-    generator = SonarQubeReportGenerator(sonar_url, sonar_token, project_key, output_pdf, logo)
-    generator.generate_pdf()
+    parser = argparse.ArgumentParser(
+        description="Consolida la API de SonarQube y genera el PDF institucional"
+    )
+    parser.add_argument("--mode", choices=["api", "file"], default="api")
+    parser.add_argument("--sonar-url", default="")
+    parser.add_argument("--token", default="")
+    parser.add_argument("--project-key", default="")
+    parser.add_argument("--json-out", default="")
+    parser.add_argument("--json-in", default="")
+    parser.add_argument("--pdf-out", required=True)
+    parser.add_argument("--repo", default="")
+    parser.add_argument("--branch", default="")
+    parser.add_argument("--build", default="0")
+    parser.add_argument("--commit", default="")
+    parser.add_argument("--repo-url", default="")
+    args = parser.parse_args()
 
-if __name__ == '__main__':
+    if args.mode == "api":
+        if not (args.sonar_url and args.token and args.project_key and args.json_out):
+            print("[SonarQube] Faltan parámetros para el modo api "
+                  "(--sonar-url --token --project-key --json-out)")
+            sys.exit(0)
+
+        consolidated = fetch_consolidated(args.sonar_url, args.token, args.project_key)
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(consolidated, fh, indent=2, ensure_ascii=False)
+        print(f"[SonarQube] JSON consolidado: {args.json_out} "
+              f"({len(consolidated.get('issues', []))} issues, "
+              f"{len(consolidated.get('hotspots', []))} hotspots)")
+        json_path = args.json_out
+    else:
+        json_path = args.json_in
+        if not json_path:
+            print("[SonarQube] El modo file requiere --json-in")
+            sys.exit(0)
+
+    SonarQubeReport(
+        json_path, args.pdf_out,
+        repo_name=args.repo, branch_name=args.branch,
+        build_number=args.build, commit_sha=args.commit,
+        repo_url=args.repo_url,
+    ).build()
+
+
+if __name__ == "__main__":
     main()

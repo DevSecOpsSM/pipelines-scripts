@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+sm_report_style.py — Base institucional de reportes PDF · Simón Movilidad · Ciberseguridad
+===========================================================================================
+
+Módulo compartido por TODOS los generadores de PDF del pipeline DevSecOps.
+Centraliza la identidad visual (extraída de "Template SM Ciber.docx") y la
+maquetación común, eliminando la duplicación que existía entre los scripts.
+
+Identidad visual (valores exactos del template corporativo):
+    Tipografía   : Helvetica Neue (fallback automático a Helvetica)
+    Cabecera     : #1C1C1C (negro institucional) con texto #FFFFFF
+    Acento       : #00CCAF (turquesa primario) · #5CD2C1 (turquesa claro)
+    Texto        : #1F2A36 (azul oscuro) · #666666 (gris secundario)
+    Bordes       : #AEAAAA
+    Severidades  : #EFB0A8 (crítica) · #F7CFA4 (alta) · #FAE7B5 (media)
+                   #CFE7D5 (baja)    · #E8E8E8 (info)
+    Marca de agua: escudo Simón centrado, opacidad baja, en todas las páginas
+    Pie          : "Confidencial · Página X de Y"
+
+REGLA CRÍTICA DE ESTE MÓDULO — CERO TRUNCAMIENTO
+    Ninguna función de este archivo corta texto ni agrega puntos suspensivos.
+    Todo contenido largo se renderiza en `Paragraph`, que fluye y pagina solo.
+    Si algún generador necesita recortar, debe justificarlo explícitamente.
+
+Codificación de documentos:
+    SM-CYBER-{REPO_NAME}-{TOOL}-{BUILD_NUMBER}
+"""
+
+import html
+import os
+import re
+from datetime import datetime
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import (
+    KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+)
+
+# ════════════════════════════════════════════════════════════════════════════
+# PALETA INSTITUCIONAL
+# ════════════════════════════════════════════════════════════════════════════
+
+BLACK_HEADER = colors.HexColor("#1C1C1C")
+TURQUOISE = colors.HexColor("#00CCAF")
+TURQUOISE_LIGHT = colors.HexColor("#5CD2C1")
+TEXT_DARK = colors.HexColor("#1F2A36")
+TEXT_GRAY = colors.HexColor("#666666")
+BORDER_GRAY = colors.HexColor("#AEAAAA")
+ROW_ALT = colors.HexColor("#F7F7F7")
+WHITE = colors.white
+
+SEV_FILL = {
+    "CRITICAL": colors.HexColor("#EFB0A8"),
+    "HIGH": colors.HexColor("#F7CFA4"),
+    "MEDIUM": colors.HexColor("#FAE7B5"),
+    "LOW": colors.HexColor("#CFE7D5"),
+    "INFO": colors.HexColor("#E8E8E8"),
+    "UNKNOWN": colors.HexColor("#E8E8E8"),
+}
+
+SEV_TEXT = {
+    "CRITICAL": colors.HexColor("#8B1A10"),
+    "HIGH": colors.HexColor("#9C4A00"),
+    "MEDIUM": colors.HexColor("#7A5C00"),
+    "LOW": colors.HexColor("#1E5B33"),
+    "INFO": colors.HexColor("#4A4A4A"),
+    "UNKNOWN": colors.HexColor("#4A4A4A"),
+}
+
+SEV_LABEL_ES = {
+    "CRITICAL": "CRÍTICA",
+    "HIGH": "ALTA",
+    "MEDIUM": "MEDIA",
+    "LOW": "BAJA",
+    "INFO": "INFORMATIVA",
+    "UNKNOWN": "SIN CLASIFICAR",
+}
+
+SEV_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "UNKNOWN"]
+
+# Tabla CVSSv3 oficial SIMON — idéntica a quality_gate_consolidator.py.
+# (umbral_de_bloqueo, rango_cvss, SLA de remediación)
+CVSS_TABLE = {
+    "CRITICAL": (0, "9.0 – 10.0", "24 horas calendario"),
+    "HIGH": (0, "7.0 – 8.9", "7 días calendario"),
+    "MEDIUM": (0, "4.0 – 6.9", "30 días calendario"),
+    "LOW": (20, "0.1 – 3.9", "90 días calendario"),
+    "INFO": (50, "No aplica", "Backlog / mejora continua"),
+}
+
+# ════════════════════════════════════════════════════════════════════════════
+# TIPOGRAFÍA
+# ════════════════════════════════════════════════════════════════════════════
+
+FONT_REGULAR = "Helvetica"
+FONT_BOLD = "Helvetica-Bold"
+FONT_MONO = "Courier"
+
+
+def _register_fonts():
+    """
+    Intenta registrar Helvetica Neue desde las rutas típicas de Windows/Linux.
+    Si no está disponible (caso normal en un agente Jenkins Linux), se mantiene
+    Helvetica, que es métricamente equivalente y está embebida en el core de PDF.
+    """
+    global FONT_REGULAR, FONT_BOLD
+
+    candidates = [
+        ("HelveticaNeue", "/usr/share/fonts/truetype/HelveticaNeue.ttf",
+         "/usr/share/fonts/truetype/HelveticaNeue-Bold.ttf"),
+        ("HelveticaNeue", "C:/Windows/Fonts/HelveticaNeue.ttf",
+         "C:/Windows/Fonts/HelveticaNeue-Bold.ttf"),
+        ("HelveticaNeue", "/Library/Fonts/HelveticaNeue.ttc",
+         "/Library/Fonts/HelveticaNeue.ttc"),
+    ]
+
+    for name, regular, bold in candidates:
+        try:
+            if os.path.exists(regular) and os.path.exists(bold):
+                pdfmetrics.registerFont(TTFont(name, regular))
+                pdfmetrics.registerFont(TTFont(f"{name}-Bold", bold))
+                FONT_REGULAR = name
+                FONT_BOLD = f"{name}-Bold"
+                return
+        except Exception:
+            continue
+
+
+_register_fonts()
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# UTILIDADES DE TEXTO — SIN TRUNCAMIENTO
+# ════════════════════════════════════════════════════════════════════════════
+
+_URL_RE = re.compile(r"(https?://[^\s<>\"')\]]+)")
+
+
+def esc(value) -> str:
+    """Escapa texto para uso seguro dentro de un Paragraph de reportlab."""
+    if value is None:
+        return ""
+    return html.escape(str(value), quote=False)
+
+
+def linkify(value) -> str:
+    """
+    Escapa el texto y convierte las URLs en hipervínculos azules clicables.
+    Los enlaces se conservan COMPLETOS — nunca se acortan.
+    """
+    if value is None:
+        return ""
+    text = esc(value)
+
+    def _replace(match):
+        url = match.group(1)
+        return f'<link href="{url}" color="#0563C1"><u>{url}</u></link>'
+
+    return _URL_RE.sub(_replace, text)
+
+
+# Umbral a partir del cual un valor deja de renderizarse dentro de una celda de
+# tabla y pasa a fluir como párrafos independientes.
+#
+# Motivo técnico: reportlab NO sabe partir una fila de tabla entre páginas. Una
+# celda cuyo contenido supere el alto de página aborta la generación del PDF.
+# Los `Paragraph` sueltos, en cambio, se paginan solos sin límite. Por eso el
+# contenido extenso se saca de la tabla en lugar de recortarse: así se cumple la
+# regla de cero truncamiento sin romper el documento.
+LONG_TEXT_THRESHOLD = 700
+
+# Tamaño de cada bloque al trocear texto muy extenso. El corte se hace SIEMPRE
+# en frontera de línea o de espacio: no parte palabras ni pierde caracteres.
+CHUNK_SIZE = 2500
+
+
+def split_long_text(value, chunk_size=CHUNK_SIZE):
+    """
+    Trocea texto extenso en bloques renderizables SIN perder un solo carácter.
+
+    Corta preferentemente en salto de línea y, en su defecto, en el último
+    espacio del bloque. La concatenación de los trozos devueltos reproduce el
+    texto original íntegro.
+    """
+    text = str(value or "")
+    if len(text) <= chunk_size:
+        return [text] if text else []
+
+    chunks = []
+    remaining = text
+    while len(remaining) > chunk_size:
+        window = remaining[:chunk_size]
+        cut = window.rfind("\n")
+        if cut < chunk_size // 2:
+            cut = window.rfind(" ")
+        if cut < chunk_size // 2:
+            cut = chunk_size
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:].lstrip("\n")
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def normalize_severity(raw) -> str:
+    """Normaliza cualquier etiqueta de severidad nativa a la escala institucional."""
+    if raw is None:
+        return "UNKNOWN"
+
+    value = str(raw).strip().upper()
+
+    mapping = {
+        "CRITICAL": "CRITICAL", "CRITICO": "CRITICAL", "CRÍTICO": "CRITICAL",
+        "CRITICA": "CRITICAL", "CRÍTICA": "CRITICAL", "BLOCKER": "CRITICAL",
+        "ERROR": "HIGH", "HIGH": "HIGH", "ALTA": "HIGH", "ALTO": "HIGH",
+        "MAJOR": "HIGH",
+        "WARNING": "MEDIUM", "MEDIUM": "MEDIUM", "MEDIA": "MEDIUM",
+        "MEDIO": "MEDIUM", "MODERATE": "MEDIUM",
+        "LOW": "LOW", "BAJA": "LOW", "BAJO": "LOW", "MINOR": "LOW",
+        "NOTE": "LOW", "STYLE": "LOW",
+        "INFO": "INFO", "INFORMATIONAL": "INFO", "INFORMATIVA": "INFO",
+        "NONE": "INFO",
+    }
+    return mapping.get(value, "UNKNOWN")
+
+
+def cvss_to_severity(score) -> str:
+    """Convierte un score CVSS numérico a la escala institucional."""
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return "UNKNOWN"
+
+    if value >= 9.0:
+        return "CRITICAL"
+    if value >= 7.0:
+        return "HIGH"
+    if value >= 4.0:
+        return "MEDIUM"
+    if value > 0:
+        return "LOW"
+    return "INFO"
+
+
+MESES_ES = [
+    "enero", "febrero", "marzo", "abril", "mayo", "junio",
+    "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre",
+]
+
+
+def fecha_larga(dt) -> str:
+    """Fecha en español sin depender del locale del agente Jenkins."""
+    return (f"{dt.day} de {MESES_ES[dt.month - 1]} de {dt.year} · "
+            f"{dt.strftime('%H:%M')}")
+
+
+def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
+    """
+    Construye el código institucional del documento.
+
+        SM-CYBER-{REPO_NAME}-{TOOL}-{BUILD_NUMBER}
+
+    El nombre del repositorio va DENTRO del código: eso garantiza unicidad
+    entre tareas de Jenkins distintas aunque ambas vayan por su build #1.
+    """
+    repo = (repo_name or "UNKNOWN").strip()
+    build = str(build_number or "0").strip()
+    return f"SM-CYBER-{repo}-{tool.upper()}-{build}"
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# BASE DE REPORTE
+# ════════════════════════════════════════════════════════════════════════════
+
+class SMReportBase:
+    """
+    Clase base de todos los reportes PDF de Ciberseguridad Simón.
+
+    Aporta: portada, cabecera/pie con marca de agua, tabla de metadatos del
+    escaneo (repo, rama, commit, código del documento), resumen ejecutivo,
+    distribución por severidad con porcentajes, tabla CVSSv3 con SLA y los
+    bloques de hallazgo detallados — todos SIN truncamiento de contenido.
+
+    Cada generador concreto implementa:
+        TOOL_KEY / TOOL_NAME / TOOL_CATEGORY   metadatos de la herramienta
+        load()                                  parsea su JSON nativo
+        findings_columns()                      encabezados de su tabla resumen
+        finding_row(finding)                    fila resumen de un hallazgo
+        finding_detail_blocks(finding)          bloques detallados del hallazgo
+    """
+
+    TOOL_KEY = "generic"
+    TOOL_NAME = "Herramienta"
+    TOOL_CATEGORY = "Análisis de seguridad"
+    TOOL_DESCRIPTION = ""
+
+    # Homologación de severidad específica de la herramienta.
+    #
+    # Debe reproducir EXACTAMENTE el mapeo del workflow gemelo en GitHub Actions
+    # (pipelines-centrales/.github/workflows/sec-*.yml). Si los dos motores
+    # homologan distinto, el mismo hallazgo produce veredictos diferentes en cada
+    # pipeline y dejan de ser gemelos. Vacío = se usa la homologación genérica.
+    SEVERITY_MAP = {}
+
+    # Anchos relativos de la tabla resumen de hallazgos (deben sumar 1.0)
+    SUMMARY_COL_RATIOS = (0.10, 0.24, 0.30, 0.36)
+
+    def __init__(self, json_path, pdf_path, repo_name="", branch_name="",
+                 build_number="0", commit_sha="", repo_url="",
+                 logo_filename="Logo_Simon_Ultimo.png",
+                 watermark_filename="Escudo_Simon_Watermark.png"):
+        self.json_path = json_path
+        self.pdf_path = pdf_path
+        self.repo_name = repo_name or "Repositorio"
+        self.branch_name = branch_name or "N/D"
+        self.build_number = str(build_number or "0")
+        self.commit_sha = commit_sha or ""
+        self.repo_url = repo_url or ""
+
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        self.logo_path = os.path.join(script_dir, logo_filename)
+        self.watermark_path = os.path.join(script_dir, watermark_filename)
+
+        self.doc_code = build_doc_code(self.repo_name, self.TOOL_KEY, self.build_number)
+        self.scan_date = datetime.now()
+
+        self.findings = []
+        self.raw = None
+        self.extra_stats = {}
+        self.load_error = ""
+
+        self.styles = getSampleStyleSheet()
+        self._setup_styles()
+
+    # ── Estilos ────────────────────────────────────────────────────────────
+
+    def _setup_styles(self):
+        add = self.styles.add
+
+        add(ParagraphStyle(
+            name="SMCover", fontName=FONT_BOLD, fontSize=22, leading=27,
+            textColor=TEXT_DARK, alignment=TA_CENTER, spaceAfter=6,
+        ))
+        add(ParagraphStyle(
+            name="SMCoverSub", fontName=FONT_REGULAR, fontSize=12, leading=16,
+            textColor=TEXT_GRAY, alignment=TA_CENTER, spaceAfter=24,
+        ))
+        add(ParagraphStyle(
+            name="SMH1", fontName=FONT_BOLD, fontSize=14, leading=18,
+            textColor=TEXT_DARK, spaceBefore=4, spaceAfter=10,
+            borderColor=TURQUOISE, borderWidth=1.2, borderPadding=8,
+            borderRadius=3,
+        ))
+        add(ParagraphStyle(
+            name="SMH2", fontName=FONT_BOLD, fontSize=11.5, leading=15,
+            textColor=TURQUOISE, spaceBefore=12, spaceAfter=6,
+        ))
+        add(ParagraphStyle(
+            name="SMH3", fontName=FONT_BOLD, fontSize=10, leading=13,
+            textColor=TEXT_DARK, spaceBefore=10, spaceAfter=4,
+        ))
+        add(ParagraphStyle(
+            name="SMBody", fontName=FONT_REGULAR, fontSize=9.5, leading=13,
+            textColor=TEXT_DARK, alignment=TA_JUSTIFY, spaceAfter=6,
+        ))
+        add(ParagraphStyle(
+            name="SMCell", fontName=FONT_REGULAR, fontSize=8, leading=10.5,
+            textColor=TEXT_DARK, alignment=TA_LEFT,
+        ))
+        add(ParagraphStyle(
+            name="SMCellHead", fontName=FONT_BOLD, fontSize=8, leading=10.5,
+            textColor=WHITE, alignment=TA_LEFT,
+        ))
+        add(ParagraphStyle(
+            name="SMMono", fontName=FONT_MONO, fontSize=7.5, leading=10,
+            textColor=TEXT_DARK, alignment=TA_LEFT,
+        ))
+        add(ParagraphStyle(
+            name="SMToc", fontName=FONT_REGULAR, fontSize=9.5, leading=15,
+            textColor=TEXT_DARK, leftIndent=12,
+        ))
+
+    # ── Cabecera, pie y marca de agua ──────────────────────────────────────
+
+    def _draw_page_furniture(self, canvas, doc):
+        canvas.saveState()
+        width, height = letter
+
+        # Marca de agua — escudo centrado, muy tenue, detrás del contenido
+        if os.path.exists(self.watermark_path):
+            try:
+                canvas.saveState()
+                canvas.setFillAlpha(0.06)
+                canvas.setStrokeAlpha(0.06)
+                wm_w = 3.6 * inch
+                wm_h = 4.9 * inch
+                canvas.drawImage(
+                    self.watermark_path,
+                    (width - wm_w) / 2.0, (height - wm_h) / 2.0,
+                    width=wm_w, height=wm_h,
+                    preserveAspectRatio=True, mask="auto",
+                )
+                canvas.restoreState()
+            except Exception:
+                pass
+
+        # Logo institucional
+        if os.path.exists(self.logo_path):
+            try:
+                canvas.drawImage(
+                    self.logo_path, 40, height - 62,
+                    width=120, height=34,
+                    preserveAspectRatio=True, mask="auto",
+                )
+            except Exception:
+                pass
+
+        # Bloque de identificación del documento (derecha)
+        canvas.setFont(FONT_REGULAR, 7.5)
+        canvas.setFillColor(TEXT_GRAY)
+        right = width - 40
+        canvas.drawRightString(right, height - 36, f"{self.TOOL_NAME} · {self.repo_name}")
+        canvas.drawRightString(right, height - 46, f"Código: {self.doc_code}")
+        canvas.drawRightString(
+            right, height - 56,
+            f"Vigente desde: {self.scan_date.strftime('%d/%m/%Y')} · Clasificación: Confidencial",
+        )
+
+        # Regla turquesa
+        canvas.setStrokeColor(TURQUOISE)
+        canvas.setLineWidth(1.5)
+        canvas.line(40, height - 68, width - 40, height - 68)
+
+        # Pie
+        canvas.setFont(FONT_REGULAR, 7.5)
+        canvas.setFillColor(TEXT_GRAY)
+        canvas.drawCentredString(
+            width / 2.0, 28,
+            f"Confidencial · Página {canvas.getPageNumber()}",
+        )
+        canvas.setStrokeColor(BORDER_GRAY)
+        canvas.setLineWidth(0.5)
+        canvas.line(40, 42, width - 40, 42)
+
+        canvas.restoreState()
+
+    # ── Bloques reutilizables ──────────────────────────────────────────────
+
+    def _table_style(self, header_rows=1, body_font_size=8):
+        return TableStyle([
+            ("BACKGROUND", (0, 0), (-1, header_rows - 1), BLACK_HEADER),
+            ("TEXTCOLOR", (0, 0), (-1, header_rows - 1), WHITE),
+            ("FONTNAME", (0, 0), (-1, header_rows - 1), FONT_BOLD),
+            ("FONTSIZE", (0, 0), (-1, -1), body_font_size),
+            ("FONTNAME", (0, header_rows), (-1, -1), FONT_REGULAR),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("GRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
+            ("ROWBACKGROUNDS", (0, header_rows), (-1, -1), [WHITE, ROW_ALT]),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ])
+
+    def _head_cells(self, labels):
+        return [Paragraph(f"<b>{esc(l)}</b>", self.styles["SMCellHead"]) for l in labels]
+
+    def cell(self, value, mono=False):
+        """Celda de tabla con texto COMPLETO — se envuelve, nunca se corta."""
+        style = self.styles["SMMono"] if mono else self.styles["SMCell"]
+        return Paragraph(linkify(value), style)
+
+    def sev_cell(self, severity):
+        sev = self.sev(severity)
+        return Paragraph(
+            f'<b><font color="#{SEV_TEXT[sev].hexval()[2:]}">{SEV_LABEL_ES[sev]}</font></b>',
+            self.styles["SMCell"],
+        )
+
+    # ── Portada y metadatos ────────────────────────────────────────────────
+
+    def cover(self):
+        el = [Spacer(1, 1.1 * inch)]
+        el.append(Paragraph("REPORTE DE ANÁLISIS DE SEGURIDAD", self.styles["SMCover"]))
+        el.append(Paragraph(
+            f"{esc(self.TOOL_NAME)} · {esc(self.TOOL_CATEGORY)}",
+            self.styles["SMCoverSub"],
+        ))
+        el.append(Spacer(1, 0.3 * inch))
+        el.append(self.metadata_table())
+        el.append(Spacer(1, 0.35 * inch))
+        el.append(self.toc())
+        el.append(PageBreak())
+        return el
+
+    def metadata_table(self):
+        commit_display = self.commit_sha if self.commit_sha else "No informado"
+        rows = [
+            self._head_cells(["Campo", "Detalle"]),
+            [self.cell("Aplicación / Repositorio"), self.cell(self.repo_name)],
+            [self.cell("Rama analizada"), self.cell(self.branch_name)],
+            [self.cell("Commit analizado"), self.cell(commit_display, mono=True)],
+            [self.cell("URL del repositorio"), self.cell(self.repo_url or "No informada")],
+            [self.cell("Herramienta"), self.cell(f"{self.TOOL_NAME} — {self.TOOL_CATEGORY}")],
+            [self.cell("Fecha de escaneo"), self.cell(fecha_larga(self.scan_date))],
+            [self.cell("Código del documento"), self.cell(self.doc_code, mono=True)],
+            [self.cell("Ejecución Jenkins"), self.cell(f"Build #{self.build_number}")],
+            [self.cell("Clasificación"), self.cell("Confidencial")],
+        ]
+        t = Table(rows, colWidths=[2.1 * inch, 4.4 * inch], repeatRows=1)
+        t.setStyle(self._table_style())
+        return t
+
+    def toc(self):
+        el = [Paragraph("Contenido", self.styles["SMH1"])]
+        for line in [
+            "1. Resumen ejecutivo",
+            "2. Distribución por severidad y criticidad",
+            "3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
+            f"4. Hallazgos consolidados ({self.TOOL_NAME})",
+            "5. Detalle completo de hallazgos",
+        ]:
+            el.append(Paragraph(esc(line), self.styles["SMToc"]))
+        return KeepTogether(el)
+
+    # ── Estadística ────────────────────────────────────────────────────────
+
+    def sev(self, raw):
+        """Homologa una severidad aplicando primero el mapeo de la herramienta."""
+        if self.SEVERITY_MAP:
+            key = str(raw or "").strip().upper()
+            if key in self.SEVERITY_MAP:
+                return self.SEVERITY_MAP[key]
+        return normalize_severity(raw)
+
+    def severity_counts(self):
+        counts = {sev: 0 for sev in SEV_ORDER}
+        for f in self.findings:
+            counts[self.sev(f.get("severity"))] += 1
+        return counts
+
+    def is_blocked(self):
+        """Aplica la tabla CVSSv3 institucional sobre los hallazgos del reporte."""
+        counts = self.severity_counts()
+        reasons = []
+        for sev, (threshold, _, _) in CVSS_TABLE.items():
+            if counts.get(sev, 0) > threshold:
+                reasons.append(f"{counts[sev]} {SEV_LABEL_ES[sev].lower()}")
+        return bool(reasons), reasons
+
+    def executive_summary(self, extra_paragraphs=None):
+        el = [Paragraph("1. Resumen ejecutivo", self.styles["SMH1"])]
+        counts = self.severity_counts()
+        total = len(self.findings)
+        blocked, reasons = self.is_blocked()
+
+        if self.load_error:
+            estado = '<font color="#8B1A10"><b>NO EVALUADO</b></font>'
+            detalle = (
+                f"No fue posible procesar la salida de {esc(self.TOOL_NAME)}: "
+                f"{esc(self.load_error)}. El resultado no puede considerarse evidencia "
+                f"de ausencia de hallazgos."
+            )
+        elif total == 0:
+            estado = '<font color="#1E5B33"><b>APROBADO</b></font>'
+            detalle = (
+                f"{esc(self.TOOL_NAME)} completó el análisis sobre el repositorio "
+                f"<b>{esc(self.repo_name)}</b> (rama <b>{esc(self.branch_name)}</b>) "
+                f"sin registrar hallazgos. El artefacto cumple los umbrales definidos "
+                f"en la tabla CVSSv3 institucional."
+            )
+        elif blocked:
+            estado = '<font color="#8B1A10"><b>NO APROBADO</b></font>'
+            detalle = (
+                f"Se identificaron <b>{total}</b> hallazgos en el repositorio "
+                f"<b>{esc(self.repo_name)}</b> (rama <b>{esc(self.branch_name)}</b>). "
+                f"Los siguientes conteos superan los umbrales institucionales: "
+                f"{esc(', '.join(reasons))}. Se requiere plan de remediación conforme "
+                f"a los acuerdos de nivel de servicio de la sección 3."
+            )
+        else:
+            estado = '<font color="#7A5C00"><b>APROBADO CON OBSERVACIONES</b></font>'
+            detalle = (
+                f"Se identificaron <b>{total}</b> hallazgos en el repositorio "
+                f"<b>{esc(self.repo_name)}</b> (rama <b>{esc(self.branch_name)}</b>), "
+                f"ninguno de los cuales supera los umbrales de bloqueo institucionales. "
+                f"Se recomienda su atención dentro de los plazos de la sección 3."
+            )
+
+        el.append(Paragraph(f"<b>Estado del análisis:</b> {estado}", self.styles["SMBody"]))
+        el.append(Paragraph(detalle, self.styles["SMBody"]))
+
+        if self.TOOL_DESCRIPTION:
+            el.append(Paragraph(
+                f"<b>Alcance de la herramienta:</b> {esc(self.TOOL_DESCRIPTION)}",
+                self.styles["SMBody"],
+            ))
+
+        resumen = (
+            f"<b>Total de hallazgos:</b> {total} &nbsp;·&nbsp; "
+            f"Críticas: {counts['CRITICAL']} &nbsp;·&nbsp; "
+            f"Altas: {counts['HIGH']} &nbsp;·&nbsp; "
+            f"Medias: {counts['MEDIUM']} &nbsp;·&nbsp; "
+            f"Bajas: {counts['LOW']} &nbsp;·&nbsp; "
+            f"Informativas: {counts['INFO']} &nbsp;·&nbsp; "
+            f"Sin clasificar: {counts['UNKNOWN']}"
+        )
+        el.append(Paragraph(resumen, self.styles["SMBody"]))
+
+        for extra in (extra_paragraphs or []):
+            el.append(Paragraph(extra, self.styles["SMBody"]))
+
+        return el
+
+    def severity_section(self):
+        el = [Paragraph("2. Distribución por severidad y criticidad", self.styles["SMH1"])]
+        counts = self.severity_counts()
+        total = len(self.findings) or 1
+
+        rows = [self._head_cells(["Severidad", "Cantidad", "Porcentaje", "Criticidad"])]
+        for sev in SEV_ORDER:
+            count = counts.get(sev, 0)
+            pct = count / total * 100 if self.findings else 0.0
+            rows.append([
+                self.sev_cell(sev),
+                self.cell(count),
+                self.cell(f"{pct:.1f} %"),
+                self.cell(CVSS_TABLE.get(sev, (0, "No aplica", ""))[1]),
+            ])
+        rows.append([
+            Paragraph("<b>TOTAL</b>", self.styles["SMCell"]),
+            Paragraph(f"<b>{len(self.findings)}</b>", self.styles["SMCell"]),
+            Paragraph("<b>100.0 %</b>", self.styles["SMCell"]),
+            self.cell(""),
+        ])
+
+        t = Table(rows, colWidths=[1.7 * inch, 1.1 * inch, 1.3 * inch, 2.4 * inch],
+                  repeatRows=1)
+        style = self._table_style()
+        for idx, sev in enumerate(SEV_ORDER, start=1):
+            style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
+        style.add("BACKGROUND", (0, len(SEV_ORDER) + 1), (-1, len(SEV_ORDER) + 1),
+                  colors.HexColor("#EDEDED"))
+        t.setStyle(style)
+        el.append(t)
+
+        for label, data in self.extra_stats.items():
+            if not data:
+                continue
+            el.append(Paragraph(esc(label), self.styles["SMH2"]))
+            rows = [self._head_cells(["Concepto", "Cantidad"])]
+            for key, value in sorted(data.items(), key=lambda kv: kv[1], reverse=True):
+                rows.append([self.cell(key), self.cell(value)])
+            t = Table(rows, colWidths=[4.8 * inch, 1.7 * inch], repeatRows=1)
+            t.setStyle(self._table_style())
+            el.append(t)
+
+        return el
+
+    def cvss_section(self):
+        el = [
+            PageBreak(),
+            Paragraph("3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
+                      self.styles["SMH1"]),
+            Paragraph(
+                "La siguiente tabla corresponde al estándar institucional de gestión de "
+                "vulnerabilidades de Simón Movilidad. Los umbrales son acumulados entre "
+                "todas las herramientas del pipeline DevSecOps y determinan el veredicto "
+                "del Quality Gate.",
+                self.styles["SMBody"],
+            ),
+        ]
+        counts = self.severity_counts()
+        rows = [self._head_cells(
+            ["Severidad", "Rango CVSSv3", "Umbral de bloqueo", "SLA de remediación",
+             "Detectadas", "Estado"]
+        )]
+        for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
+            threshold, rango, sla = CVSS_TABLE[sev]
+            count = counts.get(sev, 0)
+            exceeded = count > threshold
+            rows.append([
+                self.sev_cell(sev),
+                self.cell(rango),
+                self.cell(f"> {threshold}"),
+                self.cell(sla),
+                self.cell(count),
+                Paragraph(
+                    '<b><font color="#8B1A10">EXCEDIDO</font></b>' if exceeded
+                    else '<b><font color="#1E5B33">EN UMBRAL</font></b>',
+                    self.styles["SMCell"],
+                ),
+            ])
+        t = Table(rows, colWidths=[1.0 * inch, 0.95 * inch, 0.95 * inch, 1.5 * inch,
+                                   0.8 * inch, 1.3 * inch], repeatRows=1)
+        style = self._table_style()
+        for idx, sev in enumerate(["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], start=1):
+            style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
+        t.setStyle(style)
+        el.append(t)
+        return el
+
+    # ── Hallazgos ──────────────────────────────────────────────────────────
+
+    def findings_columns(self):
+        return ["Sev.", "Regla", "Ubicación", "Descripción"]
+
+    def finding_row(self, finding):
+        return [
+            self.sev_cell(finding.get("severity")),
+            self.cell(finding.get("rule", "")),
+            self.cell(finding.get("location", ""), mono=True),
+            self.cell(finding.get("description", "")),
+        ]
+
+    def findings_table_section(self):
+        el = [
+            PageBreak(),
+            Paragraph(f"4. Hallazgos consolidados ({esc(self.TOOL_NAME)})",
+                      self.styles["SMH1"]),
+        ]
+
+        if not self.findings:
+            el.append(Paragraph(
+                "No se registraron hallazgos para esta herramienta en el alcance analizado.",
+                self.styles["SMBody"],
+            ))
+            return el
+
+        el.append(Paragraph(
+            f"Se listan la totalidad de los <b>{len(self.findings)}</b> hallazgos "
+            f"reportados por {esc(self.TOOL_NAME)}, ordenados por severidad "
+            f"descendente. El contenido se presenta completo, sin recortes.",
+            self.styles["SMBody"],
+        ))
+
+        usable = 6.5 * inch
+        widths = [usable * r for r in self.SUMMARY_COL_RATIOS]
+        el.append(self.build_findings_table(
+            self._sorted_findings(), self.findings_columns(), widths, self.finding_row,
+        ))
+        return el
+
+    def build_findings_table(self, findings, columns, widths, row_builder,
+                             font_size=8):
+        """
+        Construye una tabla de hallazgos que reparte el contenido extenso en
+        filas de continuación en lugar de recortarlo.
+
+        reportlab no puede partir una fila entre páginas: una celda más alta que
+        la página aborta el PDF. Este método detecta esos casos y distribuye el
+        texto en filas sucesivas, conservando el contenido completo.
+        """
+        rows = [self._head_cells(columns)]
+        row_severities = []
+
+        for finding in findings:
+            sev = self.sev(finding.get("severity"))
+            base_row = row_builder(finding)
+            limit = LONG_TEXT_THRESHOLD * 2
+
+            overflow = {}
+            first_row = []
+            for col, cell_value in enumerate(base_row):
+                raw = getattr(cell_value, "text", "") or ""
+                if len(raw) > limit:
+                    chunks = split_long_text(raw, limit)
+                    first_row.append(self.cell(chunks[0]))
+                    if len(chunks) > 1:
+                        overflow[col] = chunks[1:]
+                else:
+                    first_row.append(cell_value)
+
+            rows.append(first_row)
+            row_severities.append(sev)
+
+            for extra_index in range(max((len(v) for v in overflow.values()), default=0)):
+                cont = []
+                for col in range(len(base_row)):
+                    chunks = overflow.get(col, [])
+                    cont.append(
+                        self.cell(chunks[extra_index])
+                        if extra_index < len(chunks) else self.cell("")
+                    )
+                rows.append(cont)
+                row_severities.append(sev)
+
+        table = Table(rows, colWidths=widths, repeatRows=1)
+        style = self._table_style(body_font_size=font_size)
+        for idx, sev in enumerate(row_severities, start=1):
+            style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
+        table.setStyle(style)
+        return table
+
+    def _sorted_findings(self):
+        return sorted(
+            self.findings,
+            key=lambda f: SEV_ORDER.index(self.sev(f.get("severity"))),
+        )
+
+    def finding_detail_blocks(self, finding):
+        """
+        Bloques detallados de un hallazgo. Cada generador puede sobrescribirlo
+        para exponer los campos propios de su herramienta.
+        Devuelve una lista de tuplas (etiqueta, valor, es_monoespaciado).
+        """
+        blocks = [
+            ("Severidad", SEV_LABEL_ES[self.sev(finding.get("severity"))], False),
+            ("Regla / Identificador", finding.get("rule", ""), True),
+            ("Ubicación", finding.get("location", ""), True),
+            ("Descripción", finding.get("description", ""), False),
+        ]
+        for key, label, mono in [
+            ("category", "Categoría", False),
+            ("cwe", "CWE", False),
+            ("owasp", "OWASP", False),
+            ("author", "Autor del commit", False),
+            ("commit", "Commit", True),
+            ("date", "Fecha del commit", False),
+            ("snippet", "Fragmento de código", True),
+            ("remediation", "Remediación sugerida", False),
+            ("references", "Referencias", False),
+            ("status_note", "Estado en el proyecto", False),
+        ]:
+            value = finding.get(key)
+            if value:
+                blocks.append((label, value, mono))
+        return blocks
+
+    def findings_detail_section(self):
+        el = [
+            PageBreak(),
+            Paragraph("5. Detalle completo de hallazgos", self.styles["SMH1"]),
+        ]
+
+        if not self.findings:
+            el.append(Paragraph(
+                "Sin hallazgos que detallar.", self.styles["SMBody"],
+            ))
+            return el
+
+        el.append(Paragraph(
+            "Cada hallazgo se presenta con la totalidad de los campos que expone la "
+            "herramienta: archivo, línea, categoría, descripción íntegra, referencias "
+            "y — cuando la herramienta lo provee — autor y commit de origen.",
+            self.styles["SMBody"],
+        ))
+
+        for idx, finding in enumerate(self._sorted_findings(), start=1):
+            sev = self.sev(finding.get("severity"))
+            title = finding.get("rule") or finding.get("title") or "Hallazgo"
+
+            header = Table(
+                [[Paragraph(
+                    f'<b>{idx}. {esc(title)}</b>', self.styles["SMCell"],
+                ),
+                  Paragraph(
+                      f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"],
+                  )]],
+                colWidths=[5.3 * inch, 1.2 * inch],
+            )
+            header.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#EDEDED")),
+                ("BACKGROUND", (1, 0), (1, 0), SEV_FILL[sev]),
+                ("GRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("ALIGN", (1, 0), (1, 0), "CENTER"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ]))
+
+            el.append(Spacer(1, 0.16 * inch))
+            el.append(header)
+
+            # Los campos cortos se agrupan en tabla; los extensos se emiten como
+            # párrafos sueltos para que puedan paginar (ver LONG_TEXT_THRESHOLD).
+            pending_rows = []
+
+            def _flush():
+                if not pending_rows:
+                    return
+                detail = Table(list(pending_rows), colWidths=[1.5 * inch, 5.0 * inch])
+                detail.setStyle(TableStyle([
+                    ("FONTSIZE", (0, 0), (-1, -1), 8),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("GRID", (0, 0), (-1, -1), 0.4, BORDER_GRAY),
+                    ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F2F2F2")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ]))
+                el.append(detail)
+                pending_rows.clear()
+
+            for label, value, mono in self.finding_detail_blocks(finding):
+                text = str(value or "")
+                if len(text) <= LONG_TEXT_THRESHOLD:
+                    pending_rows.append([
+                        Paragraph(f"<b>{esc(label)}</b>", self.styles["SMCell"]),
+                        self.cell(value, mono=mono),
+                    ])
+                    continue
+
+                _flush()
+                el.append(Paragraph(f"<b>{esc(label)}</b>", self.styles["SMH3"]))
+                style = self.styles["SMMono"] if mono else self.styles["SMCell"]
+                for chunk in split_long_text(text):
+                    el.append(Paragraph(linkify(chunk), style))
+
+            _flush()
+
+        return el
+
+    # ── Construcción ───────────────────────────────────────────────────────
+
+    def load(self):
+        raise NotImplementedError
+
+    def read_json(self):
+        """Lee el JSON nativo tolerando archivo ausente, vacío o corrupto."""
+        import json
+        if not os.path.exists(self.json_path):
+            self.load_error = f"archivo no encontrado ({self.json_path})"
+            return None
+        if os.path.getsize(self.json_path) == 0:
+            self.load_error = "archivo vacío"
+            return None
+        try:
+            with open(self.json_path, "r", encoding="utf-8", errors="replace") as fh:
+                return json.load(fh)
+        except Exception as exc:
+            self.load_error = f"JSON inválido ({exc})"
+            return None
+
+    def build(self):
+        try:
+            self.load()
+        except Exception as exc:
+            self.load_error = self.load_error or f"error de parseo ({exc})"
+            self.findings = []
+
+        doc = SimpleDocTemplate(
+            self.pdf_path,
+            pagesize=letter,
+            topMargin=86, bottomMargin=54, leftMargin=40, rightMargin=40,
+            title=f"{self.TOOL_NAME} — {self.repo_name}",
+            author="Área de Ciberseguridad · Simón Movilidad",
+            subject=self.doc_code,
+        )
+
+        elements = []
+        elements.extend(self.cover())
+        elements.extend(self.executive_summary())
+        elements.extend(self.severity_section())
+        elements.extend(self.cvss_section())
+        elements.extend(self.findings_table_section())
+        elements.extend(self.findings_detail_section())
+
+        doc.build(
+            elements,
+            onFirstPage=self._draw_page_furniture,
+            onLaterPages=self._draw_page_furniture,
+        )
+
+        counts = self.severity_counts()
+        print(f"[{self.TOOL_NAME}] PDF generado: {self.pdf_path}")
+        print(f"[{self.TOOL_NAME}] {len(self.findings)} hallazgo(s) — "
+              f"C:{counts['CRITICAL']} A:{counts['HIGH']} M:{counts['MEDIUM']} "
+              f"B:{counts['LOW']} I:{counts['INFO']} ?:{counts['UNKNOWN']}")
+        if self.load_error:
+            print(f"[{self.TOOL_NAME}] Advertencia: {self.load_error}")
+
+
+# ════════════════════════════════════════════════════════════════════════════
+# CLI COMÚN
+# ════════════════════════════════════════════════════════════════════════════
+
+def standard_cli(generator_class, description):
+    """
+    Interfaz de línea de comandos compartida por todos los generadores.
+
+        script.py <json_entrada> <pdf_salida>
+                  [--repo NOMBRE] [--branch RAMA] [--build N]
+                  [--commit SHA] [--repo-url URL]
+    """
+    import argparse
+
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("json_report", help="Ruta al JSON nativo de la herramienta")
+    parser.add_argument("output_pdf", help="Ruta del PDF a generar")
+    parser.add_argument("--repo", default="", help="Nombre del repositorio escaneado")
+    parser.add_argument("--branch", default="", help="Rama analizada")
+    parser.add_argument("--build", default="0", help="BUILD_NUMBER de Jenkins")
+    parser.add_argument("--commit", default="", help="SHA del commit analizado")
+    parser.add_argument("--repo-url", default="", help="URL del repositorio")
+    args = parser.parse_args()
+
+    generator = generator_class(
+        args.json_report, args.output_pdf,
+        repo_name=args.repo, branch_name=args.branch,
+        build_number=args.build, commit_sha=args.commit,
+        repo_url=args.repo_url,
+    )
+    generator.build()
+    return generator
