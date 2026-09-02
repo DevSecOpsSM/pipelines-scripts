@@ -40,6 +40,7 @@ from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
@@ -80,15 +81,25 @@ WATERMARK_H = 656.0         # v:shape style height en header1.xml
 # calibrado contra el PDF del template, donde el escudo se distingue con claridad.
 WATERMARK_ALPHA = 0.18
 
-FONT_SIZE_BODY = 9.5        # w:sz=19 en docDefaults
-FONT_SIZE_H1 = 13.0         # Heading 1
-FONT_SIZE_H2 = 11.0         # Heading 2
-FONT_SIZE_H3 = 9.5          # Heading 3
-FONT_SIZE_TITLE = 28.0      # Title
-FONT_SIZE_SUBTITLE = 24.0   # Subtitle
-FONT_SIZE_SMALL = 8.5       # w:sz=17, usado en encabezado/pie
+# Tamaños y colores medidos sobre el PDF RENDERIZADO del template, no sobre el
+# XML: cuando ambos discrepan manda lo que se ve impreso. Diferencias detectadas
+# frente al XML — el cuerpo es negro puro (no #1F2A36), el Heading 3 sí va en
+# negrita, y el título de portada es de 22 pt (no 28).
+FONT_SIZE_BODY = 9.5        # cuerpo y celdas de tabla
+FONT_SIZE_H1 = 13.0         # "1. Resumen", "Contenido"
+FONT_SIZE_H2 = 11.0         # "2.2 Criterios Estrictos de Exclusión"
+FONT_SIZE_H3 = 9.5          # "3.2.1 Núcleos Críticos Transaccionales" (negrita)
+FONT_SIZE_TITLE = 22.0      # "REPORTE DE LÍNEAS DE CÓDIGO"
+FONT_SIZE_SUBTITLE = 12.0   # "Simon Movilidad - Conteo por servicio y suma total"
+FONT_SIZE_COVER_META = 10.0 # "Área de Ciberseguridad"
+FONT_SIZE_CAPTION = 8.5     # "Tabla 1 - ..." en itálica
+FONT_SIZE_HEADER = 7.6      # texto del encabezado de página
+FONT_SIZE_SMALL = 8.5       # tablas densas de hallazgos
 TABLE_BORDER_WIDTH = 0.5    # w:sz=4 → 4/8 pt
 H1_BORDER_WIDTH = 1.0       # w:sz=8 → 8/8 pt
+
+TEXT_BODY = colors.HexColor("#000000")    # cuerpo, títulos y celdas
+CAPTION_GRAY = colors.HexColor("#AEAAAA") # pies de tabla en itálica
 
 SEV_FILL = {
     "CRITICAL": colors.HexColor("#EFB0A8"),
@@ -135,8 +146,10 @@ CVSS_TABLE = {
 
 FONT_REGULAR = "Helvetica"
 FONT_BOLD = "Helvetica-Bold"
+FONT_ITALIC = "Helvetica-Oblique"        # pies de tabla del template
+FONT_BOLD_ITALIC = "Helvetica-BoldOblique"
 FONT_MONO = "Courier"
-FONT_SERIF = "Times-Roman"   # sustituto de Georgia (Subtitle del template)
+FONT_SERIF = "Times-Roman"
 
 
 def _register_fonts():
@@ -148,35 +161,40 @@ def _register_fonts():
     embebidas en el núcleo del formato PDF. El documento conserva las mismas
     proporciones aunque el trazo difiera ligeramente.
     """
-    global FONT_REGULAR, FONT_BOLD, FONT_SERIF
+    global FONT_REGULAR, FONT_BOLD, FONT_ITALIC, FONT_BOLD_ITALIC
 
+    # (regular, bold, italic, bold-italic)
     sans = [
-        ("HelveticaNeue", "/usr/share/fonts/truetype/HelveticaNeue.ttf",
-         "/usr/share/fonts/truetype/HelveticaNeue-Bold.ttf"),
-        ("HelveticaNeue", "C:/Windows/Fonts/HelveticaNeue.ttf",
-         "C:/Windows/Fonts/HelveticaNeue-Bold.ttf"),
-        ("HelveticaNeue", "/Library/Fonts/HelveticaNeue.ttc",
-         "/Library/Fonts/HelveticaNeue.ttc"),
+        ("/usr/share/fonts/truetype/HelveticaNeue.ttf",
+         "/usr/share/fonts/truetype/HelveticaNeue-Bold.ttf",
+         "/usr/share/fonts/truetype/HelveticaNeue-Italic.ttf",
+         "/usr/share/fonts/truetype/HelveticaNeue-BoldItalic.ttf"),
+        ("C:/Windows/Fonts/HelveticaNeue.ttf",
+         "C:/Windows/Fonts/HelveticaNeue-Bold.ttf",
+         "C:/Windows/Fonts/HelveticaNeue-Italic.ttf",
+         "C:/Windows/Fonts/HelveticaNeue-BoldItalic.ttf"),
     ]
-    for name, regular, bold in sans:
+    for regular, bold, italic, bolditalic in sans:
         try:
-            if os.path.exists(regular) and os.path.exists(bold):
-                pdfmetrics.registerFont(TTFont(name, regular))
-                pdfmetrics.registerFont(TTFont(f"{name}-Bold", bold))
-                FONT_REGULAR = name
-                FONT_BOLD = f"{name}-Bold"
-                break
-        except Exception:
-            continue
-
-    for path in ("C:/Windows/Fonts/georgia.ttf",
-                 "/usr/share/fonts/truetype/msttcorefonts/Georgia.ttf",
-                 "/Library/Fonts/Georgia.ttf"):
-        try:
-            if os.path.exists(path):
-                pdfmetrics.registerFont(TTFont("Georgia", path))
-                FONT_SERIF = "Georgia"
-                break
+            if not (os.path.exists(regular) and os.path.exists(bold)):
+                continue
+            pdfmetrics.registerFont(TTFont("HelveticaNeue", regular))
+            pdfmetrics.registerFont(TTFont("HelveticaNeue-Bold", bold))
+            FONT_REGULAR = "HelveticaNeue"
+            FONT_BOLD = "HelveticaNeue-Bold"
+            if os.path.exists(italic):
+                pdfmetrics.registerFont(TTFont("HelveticaNeue-Italic", italic))
+                FONT_ITALIC = "HelveticaNeue-Italic"
+            if os.path.exists(bolditalic):
+                pdfmetrics.registerFont(TTFont("HelveticaNeue-BoldItalic", bolditalic))
+                FONT_BOLD_ITALIC = "HelveticaNeue-BoldItalic"
+            # Registrar la familia permite que <b> e <i> dentro de un Paragraph
+            # elijan el corte correcto en lugar de simular el grosor.
+            registerFontFamily(
+                "HelveticaNeue", normal=FONT_REGULAR, bold=FONT_BOLD,
+                italic=FONT_ITALIC, boldItalic=FONT_BOLD_ITALIC,
+            )
+            break
         except Exception:
             continue
 
@@ -430,22 +448,28 @@ class SMReportBase:
     def _setup_styles(self):
         add = self.styles.add
 
-        # Todos los tamaños y colores replican los estilos del template
-        # corporativo (Title, Subtitle, Heading 1/2/3, Normal).
+        # Cada estilo reproduce una fuente, tamaño y color medidos sobre el PDF
+        # del template corporativo. La familia se registra completa para que
+        # <b> e <i> dentro de un Paragraph tomen el corte real de la tipografía.
         add(ParagraphStyle(
-            name="SMCover", fontName=FONT_REGULAR, fontSize=FONT_SIZE_TITLE,
-            leading=FONT_SIZE_TITLE * 1.18, textColor=TEXT_DARK,
+            name="SMCover", fontName=FONT_BOLD, fontSize=FONT_SIZE_TITLE,
+            leading=FONT_SIZE_TITLE * 1.2, textColor=TEXT_BODY,
             alignment=TA_CENTER, spaceAfter=8,
         ))
         add(ParagraphStyle(
-            name="SMCoverSub", fontName=FONT_SERIF, fontSize=FONT_SIZE_SUBTITLE,
-            leading=FONT_SIZE_SUBTITLE * 1.18, textColor=TEXT_GRAY,
-            alignment=TA_CENTER, spaceAfter=26,
+            name="SMCoverSub", fontName=FONT_REGULAR, fontSize=FONT_SIZE_SUBTITLE,
+            leading=FONT_SIZE_SUBTITLE * 1.3, textColor=TEXT_BODY,
+            alignment=TA_CENTER, spaceAfter=10,
         ))
-        # Heading 1: recuadro completo turquesa #3ECAB6 a 1 pt, como el template.
+        add(ParagraphStyle(
+            name="SMCoverMeta", fontName=FONT_BOLD, fontSize=FONT_SIZE_COVER_META,
+            leading=FONT_SIZE_COVER_META * 1.4, textColor=TEXT_BODY,
+            alignment=TA_CENTER, spaceAfter=22,
+        ))
+        # Heading 1: recuadro completo turquesa #3ECAB6 a 1 pt.
         add(ParagraphStyle(
             name="SMH1", fontName=FONT_BOLD, fontSize=FONT_SIZE_H1,
-            leading=FONT_SIZE_H1 * 1.3, textColor=TEXT_DARK,
+            leading=FONT_SIZE_H1 * 1.3, textColor=TEXT_BODY,
             spaceBefore=6, spaceAfter=11,
             borderColor=TURQUOISE_BORDER, borderWidth=H1_BORDER_WIDTH,
             borderPadding=7, borderRadius=2,
@@ -455,34 +479,48 @@ class SMReportBase:
             leading=FONT_SIZE_H2 * 1.35, textColor=TURQUOISE,
             spaceBefore=12, spaceAfter=6,
         ))
-        # Heading 3 del template NO es negrita y va en turquesa claro.
+        # En el PDF del template el Heading 3 SÍ va en negrita, aunque el XML
+        # del estilo diga lo contrario. Manda lo impreso.
         add(ParagraphStyle(
-            name="SMH3", fontName=FONT_REGULAR, fontSize=FONT_SIZE_H3,
+            name="SMH3", fontName=FONT_BOLD, fontSize=FONT_SIZE_H3,
             leading=FONT_SIZE_H3 * 1.35, textColor=TURQUOISE_LIGHT,
             spaceBefore=10, spaceAfter=4,
         ))
         add(ParagraphStyle(
             name="SMBody", fontName=FONT_REGULAR, fontSize=FONT_SIZE_BODY,
-            leading=FONT_SIZE_BODY * 1.38, textColor=TEXT_DARK,
+            leading=FONT_SIZE_BODY * 1.38, textColor=TEXT_BODY,
             alignment=TA_JUSTIFY, spaceAfter=6,
         ))
+        # Pie de tabla en itálica gris, como "Tabla 1 - ..." en el template.
         add(ParagraphStyle(
-            name="SMCell", fontName=FONT_REGULAR, fontSize=FONT_SIZE_SMALL,
-            leading=FONT_SIZE_SMALL * 1.28, textColor=TEXT_DARK,
+            name="SMCaption", fontName=FONT_ITALIC, fontSize=FONT_SIZE_CAPTION,
+            leading=FONT_SIZE_CAPTION * 1.35, textColor=CAPTION_GRAY,
+            alignment=TA_LEFT, spaceBefore=3, spaceAfter=9,
+        ))
+        add(ParagraphStyle(
+            name="SMCell", fontName=FONT_REGULAR, fontSize=FONT_SIZE_BODY,
+            leading=FONT_SIZE_BODY * 1.25, textColor=TEXT_BODY,
             alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
-            name="SMCellHead", fontName=FONT_BOLD, fontSize=FONT_SIZE_SMALL,
-            leading=FONT_SIZE_SMALL * 1.28, textColor=WHITE, alignment=TA_LEFT,
+            name="SMCellHead", fontName=FONT_BOLD, fontSize=FONT_SIZE_BODY,
+            leading=FONT_SIZE_BODY * 1.25, textColor=WHITE, alignment=TA_LEFT,
+        ))
+        # Tablas densas de hallazgos: mismo estilo, cuerpo reducido para que
+        # quepan las columnas sin recortar contenido.
+        add(ParagraphStyle(
+            name="SMCellDense", fontName=FONT_REGULAR, fontSize=FONT_SIZE_SMALL,
+            leading=FONT_SIZE_SMALL * 1.25, textColor=TEXT_BODY,
+            alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
             name="SMMono", fontName=FONT_MONO, fontSize=FONT_SIZE_SMALL - 0.5,
-            leading=FONT_SIZE_SMALL * 1.25, textColor=TEXT_DARK,
+            leading=FONT_SIZE_SMALL * 1.25, textColor=TEXT_BODY,
             alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
             name="SMToc", fontName=FONT_REGULAR, fontSize=FONT_SIZE_BODY,
-            leading=FONT_SIZE_BODY * 1.55, textColor=TEXT_DARK, leftIndent=12,
+            leading=FONT_SIZE_BODY * 1.55, textColor=TEXT_BODY, leftIndent=12,
         ))
 
     # ── Cabecera, pie y marca de agua ──────────────────────────────────────
@@ -536,9 +574,9 @@ class SMReportBase:
         # ── Identificación del documento (alineada a la derecha) ────────────
         # El template usa una sola línea; aquí se emplean dos porque el código
         # institucional del documento debe figurar en todas las páginas.
-        canvas.setFont(FONT_REGULAR, FONT_SIZE_SMALL - 1)
-        canvas.setFillColor(TEXT_GRAY)
-        line_h = (FONT_SIZE_SMALL - 1) * 1.3
+        canvas.setFont(FONT_REGULAR, FONT_SIZE_HEADER)
+        canvas.setFillColor(TEXT_BODY)
+        line_h = FONT_SIZE_HEADER * 1.3
         canvas.drawRightString(
             right, header_top - line_h,
             f"{self.TOOL_NAME} · {self.repo_name} · Ciberseguridad · "
@@ -565,8 +603,8 @@ class SMReportBase:
     def _draw_footer(self, canv, total_pages):
         width, _ = letter
         canv.saveState()
-        canv.setFont(FONT_REGULAR, FONT_SIZE_SMALL)
-        canv.setFillColor(TEXT_GRAY)
+        canv.setFont(FONT_REGULAR, FONT_SIZE_HEADER)
+        canv.setFillColor(TEXT_BODY)
         canv.drawCentredString(
             width / 2.0, FOOTER_DIST - 8,
             f"Confidencial · Página {canv.getPageNumber()} de {total_pages}",
@@ -591,33 +629,52 @@ class SMReportBase:
             ("RIGHTPADDING", (0, 0), (-1, -1), 6),
         ])
 
-    def _head_cells(self, labels):
-        return [Paragraph(f"<b>{esc(l)}</b>", self.styles["SMCellHead"]) for l in labels]
+    def _head_cells(self, labels, dense=False):
+        style = self.styles["SMCellHead"]
+        if dense:
+            style = ParagraphStyle("SMCellHeadDense", parent=style,
+                                   fontSize=FONT_SIZE_SMALL,
+                                   leading=FONT_SIZE_SMALL * 1.25)
+        return [Paragraph(f"<b>{esc(l)}</b>", style) for l in labels]
 
-    def cell(self, value, mono=False):
+    def cell(self, value, mono=False, dense=False):
         """Celda de tabla con texto COMPLETO — se envuelve, nunca se corta."""
-        style = self.styles["SMMono"] if mono else self.styles["SMCell"]
+        if mono:
+            style = self.styles["SMMono"]
+        elif dense:
+            style = self.styles["SMCellDense"]
+        else:
+            style = self.styles["SMCell"]
         return Paragraph(linkify(value), style)
 
-    def sev_cell(self, severity):
+    def sev_cell(self, severity, dense=False):
         sev = self.sev(severity)
+        style = self.styles["SMCellDense" if dense else "SMCell"]
         return Paragraph(
             f'<b><font color="#{SEV_TEXT[sev].hexval()[2:]}">{SEV_LABEL_ES[sev]}</font></b>',
-            self.styles["SMCell"],
+            style,
         )
+
+    def caption(self, text):
+        """Pie de tabla en itálica gris, como los del template corporativo."""
+        return Paragraph(esc(text), self.styles["SMCaption"])
 
     # ── Portada y metadatos ────────────────────────────────────────────────
 
     def cover(self):
-        el = [Spacer(1, 1.1 * inch)]
+        el = [Spacer(1, 1.0 * inch)]
         el.append(Paragraph("REPORTE DE ANÁLISIS DE SEGURIDAD", self.styles["SMCover"]))
         el.append(Paragraph(
             f"{esc(self.TOOL_NAME)} · {esc(self.TOOL_CATEGORY)}",
             self.styles["SMCoverSub"],
         ))
-        el.append(Spacer(1, 0.3 * inch))
+        el.append(Paragraph("Área de Ciberseguridad", self.styles["SMCoverMeta"]))
+        el.append(Spacer(1, 0.25 * inch))
         el.append(self.metadata_table())
-        el.append(Spacer(1, 0.35 * inch))
+        el.append(self.caption(
+            f"Tabla 1 — Identificación del análisis · {self.doc_code}"
+        ))
+        el.append(Spacer(1, 0.3 * inch))
         el.append(self.toc())
         el.append(PageBreak())
         return el
@@ -772,6 +829,9 @@ class SMReportBase:
                   colors.HexColor("#EDEDED"))
         t.setStyle(style)
         el.append(t)
+        el.append(self.caption(
+            "Tabla 2 — Distribución de hallazgos por severidad y rango CVSSv3"
+        ))
 
         for label, data in self.extra_stats.items():
             if not data:
@@ -880,7 +940,7 @@ class SMReportBase:
         la página aborta el PDF. Este método detecta esos casos y distribuye el
         texto en filas sucesivas, conservando el contenido completo.
         """
-        rows = [self._head_cells(columns)]
+        rows = [self._head_cells(columns, dense=True)]
         row_severities = []
 
         for finding in findings:
@@ -894,7 +954,7 @@ class SMReportBase:
                 raw = getattr(cell_value, "text", "") or ""
                 if len(raw) > limit:
                     chunks = split_long_text(raw, limit)
-                    first_row.append(self.cell(chunks[0]))
+                    first_row.append(self.cell(chunks[0], dense=True))
                     if len(chunks) > 1:
                         overflow[col] = chunks[1:]
                 else:
@@ -908,8 +968,8 @@ class SMReportBase:
                 for col in range(len(base_row)):
                     chunks = overflow.get(col, [])
                     cont.append(
-                        self.cell(chunks[extra_index])
-                        if extra_index < len(chunks) else self.cell("")
+                        self.cell(chunks[extra_index], dense=True)
+                        if extra_index < len(chunks) else self.cell("", dense=True)
                     )
                 rows.append(cont)
                 row_severities.append(sev)

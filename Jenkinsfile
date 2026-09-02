@@ -276,9 +276,15 @@ docker_scan() {
                     sh '''
                         set +e
                         echo "Instalando Semgrep ${SEMGREP_VERSION}..."
+                        # setuptools es obligatorio: Python 3.12+ ya no lo trae de
+                        # serie y una dependencia de Semgrep (opentelemetry) importa
+                        # pkg_resources, que vive dentro de setuptools. Sin él,
+                        # Semgrep instala bien pero revienta al arrancar con
+                        # "ModuleNotFoundError: No module named 'pkg_resources'".
                         python3 -m pip install --quiet --break-system-packages \
-                            "semgrep==${SEMGREP_VERSION}" 2>/dev/null || \
-                        python3 -m pip install --quiet "semgrep==${SEMGREP_VERSION}"
+                            setuptools "semgrep==${SEMGREP_VERSION}" 2>/dev/null || \
+                        python3 -m pip install --quiet \
+                            setuptools "semgrep==${SEMGREP_VERSION}"
 
                         # pip instala el ejecutable en ~/.local/bin, que no suele
                         # estar en el PATH del agente. Sin esto el stage imprime
@@ -286,13 +292,17 @@ docker_scan() {
                         # como si el análisis hubiera pasado limpio.
                         export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 
-                        if command -v semgrep >/dev/null 2>&1; then
+                        # Se comprueba que ARRANQUE, no solo que exista: un binario
+                        # presente pero que falla al importar sus dependencias
+                        # produciría 0 hallazgos sin que nadie lo note.
+                        if semgrep --version >/dev/null 2>&1; then
                             SEMGREP="semgrep"
-                        elif python3 -c "import semgrep" 2>/dev/null; then
+                        elif python3 -m semgrep --version >/dev/null 2>&1; then
                             SEMGREP="python3 -m semgrep"
                         else
-                            echo "ERROR: Semgrep no quedó instalado. El análisis SAST NO se ejecutó."
-                            echo '{"results":[],"errors":[{"message":"Semgrep no disponible en el agente"}],"version":"0"}' \
+                            echo "ERROR: Semgrep no arranca en este agente. El análisis SAST NO se ejecutó."
+                            semgrep --version 2>&1 | tail -5
+                            echo '{"results":[],"errors":[{"message":"Semgrep no pudo ejecutarse en el agente; el analisis SAST no se realizo"}],"version":"0"}' \
                                 > "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep/${REPO_NAME}_Semgrep_Report.json"
                             exit 0
                         fi
@@ -566,18 +576,39 @@ docker_scan() {
                         . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_KICS"
 
+                        # --output-name SIN puntos: con un nombre como
+                        # "SimonMobility.Platform.Back.SimonPayment_KICS_Report",
+                        # KICS interpreta el texto tras el último punto como
+                        # extensión y no llega a escribir el JSON, aunque el
+                        # escaneo sí encuentre hallazgos. Se usa un nombre simple
+                        # y se renombra después.
                         docker_scan "checkmarx/kics:${KICS_VERSION}" "$OUT" /out \
                             scan --path /scan \
                             --exclude-paths "/scan/devsecops,/scan/Jenkinsfile,/scan/.github,/scan/node_modules,/scan/vendor,/scan/dist,/scan/build,/scan/target" \
                             --report-formats "json,html,sarif" \
                             --output-path /out \
-                            --output-name "${REPO_NAME}_KICS_Report" \
+                            --output-name "kics-report" \
                             --ignore-on-exit results 2>&1 | tail -14
 
-                        if [ ! -s "${OUT}/${REPO_NAME}_KICS_Report.json" ]; then
+                        cd "$OUT"
+                        echo "Archivos devueltos por KICS: $(ls -A . | tr '\\n' ' ')"
+                        for EXT in json html sarif; do
+                            DEST="${REPO_NAME}_KICS_Report.${EXT}"
+                            if [ -s "kics-report.${EXT}" ]; then
+                                mv -f "kics-report.${EXT}" "$DEST"
+                            else
+                                # Red de seguridad: KICS ha cambiado de convención
+                                # entre versiones; se adopta cualquier archivo con
+                                # la extensión esperada antes de darlo por perdido.
+                                CAND=$(ls -1 *."${EXT}" 2>/dev/null | grep -v "^${DEST}$" | head -1)
+                                [ -n "$CAND" ] && mv -f "$CAND" "$DEST"
+                            fi
+                        done
+
+                        if [ ! -s "${REPO_NAME}_KICS_Report.json" ]; then
                             echo "ADVERTENCIA: KICS no produjo reporte JSON."
                             echo '{"queries":[],"severity_counters":{}}' \
-                                > "${OUT}/${REPO_NAME}_KICS_Report.json"
+                                > "${REPO_NAME}_KICS_Report.json"
                         fi
                         exit 0
                     '''
@@ -662,7 +693,14 @@ docker_scan() {
                         fi
 
                         cd "${SRC_DIR}"
-                        FILES=$(find . -name "Dockerfile*" \
+                        # -iname, no -name: en Linux la búsqueda distingue
+                        # mayúsculas y un archivo llamado "dockerfile" quedaba
+                        # fuera del análisis. Se cubren además las convenciones
+                        # *.dockerfile y Containerfile.
+                        FILES=$(find . \
+                            \\( -iname "Dockerfile" -o -iname "Dockerfile.*" \
+                               -o -iname "*.dockerfile" -o -iname "Containerfile" \\) \
+                            -type f \
                             -not -path "./.git/*" \
                             -not -path "./devsecops/*" \
                             -not -path "./.github/*" \
