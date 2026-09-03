@@ -144,9 +144,17 @@ pipeline {
                 }
 
                 script {
+                    // returnStatus en lugar de dejar que falle: un repositorio
+                    // recien creado y sin commits haria abortar el pipeline
+                    // completo antes de escanear nada.
                     env.COMMIT_SHA = sh(
-                        script: "cd '${env.SRC_DIR}' && git rev-parse HEAD",
+                        script: "cd '${env.SRC_DIR}' && git rev-parse HEAD 2>/dev/null || true",
                         returnStdout: true).trim()
+                    if (!env.COMMIT_SHA) {
+                        env.COMMIT_SHA = 'no disponible'
+                        echo 'ADVERTENCIA: no se pudo determinar el commit ' +
+                             '(¿repositorio sin commits?). El análisis continúa.'
+                    }
                     echo "Commit      : ${env.COMMIT_SHA}"
                 }
 
@@ -209,22 +217,47 @@ docker_scan() {
 
     mkdir -p "$HOST_OUT" "${WORKSPACE}/tools/empty_out"
 
-    CID=$(docker create "$IMAGE" "$@" 2>/dev/null)
-    if [ -z "$CID" ]; then
-        echo "[docker_scan] No se pudo crear el contenedor de $IMAGE"
-        return 1
+    # Descarga explicita: si falla (sin red, limite de Docker Hub, tag
+    # inexistente) el motivo queda en el log en lugar de degenerar en un
+    # "no se pudo crear el contenedor" sin explicacion.
+    if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+        echo "[docker_scan] Descargando $IMAGE ..."
+        if ! docker pull "$IMAGE" 2>&1 | tail -3; then
+            echo "[docker_scan] ERROR: no se pudo descargar $IMAGE"
+            return 1
+        fi
     fi
+
+    CID=$(docker create "$IMAGE" "$@" 2>&1)
+    case "$CID" in
+        *[!0-9a-f]*|"")
+            echo "[docker_scan] ERROR al crear el contenedor de $IMAGE:"
+            echo "$CID" | tail -5
+            return 1
+            ;;
+    esac
 
     # Sin la barra final: así docker CREA el directorio destino. Con "src/." el
     # destino tendría que existir de antemano, y en un contenedor recién creado
     # (aún sin arrancar) no se puede hacer mkdir.
-    docker cp "${SRC_DIR}"                   "$CID:/scan"       >/dev/null 2>&1
+    if ! docker cp "${SRC_DIR}" "$CID:/scan" 2>&1 | tail -3; then
+        echo "[docker_scan] ERROR: no se pudo copiar el codigo al contenedor."
+        docker rm -v "$CID" >/dev/null 2>&1
+        return 1
+    fi
     docker cp "${WORKSPACE}/tools/empty_out" "$CID:${CONT_OUT}" >/dev/null 2>&1
 
     docker start -a "$CID" 2>&1
     RC=$?
 
-    docker cp "$CID:${CONT_OUT}/." "$HOST_OUT/" >/dev/null 2>&1
+    # La copia de VUELTA es el punto donde el patron docker cp puede fallar en
+    # silencio y dejar el reporte vacio sin ninguna senal en el log.
+    CP_ERR=$(docker cp "$CID:${CONT_OUT}/." "$HOST_OUT/" 2>&1)
+    if [ -n "$CP_ERR" ]; then
+        echo "[docker_scan] ADVERTENCIA al extraer resultados de $IMAGE:"
+        echo "$CP_ERR" | tail -3
+    fi
+
     docker rm -v "$CID" >/dev/null 2>&1
     return $RC
 }

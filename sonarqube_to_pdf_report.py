@@ -204,8 +204,24 @@ class SonarQubeReport(SMReportBase):
     }
 
     def load(self):
+        # Estos atributos los consultan severity_section() y executive_summary()
+        # SIEMPRE, incluso cuando la carga falla. Se inicializan antes de
+        # cualquier retorno anticipado para que un JSON ausente, vacío, nulo o
+        # corrupto produzca un reporte "NO EVALUADO" en lugar de abortar la
+        # generación de TODO el lote de PDF.
+        self.measures = {}
+        self.qg_status = "NO EVALUADO"
+        self.project_key = ""
+        self.sonar_url = ""
+
         data = self.read_json()
         if data is None:
+            return
+        if not isinstance(data, dict):
+            self.load_error = (
+                "el JSON de SonarQube no tiene la estructura esperada "
+                f"(se recibió {type(data).__name__})"
+            )
             return
         self.raw = data
 
@@ -215,15 +231,12 @@ class SonarQubeReport(SMReportBase):
         # al commit actual.
         if data.get("scanError"):
             self.load_error = data["scanError"]
-            self.measures = {}
-            self.qg_status = "NO EVALUADO"
             return
 
         self.project_key = data.get("projectKey", "")
         self.sonar_url = data.get("sonarUrl", "")
 
         # ── Métricas ────────────────────────────────────────────────────────
-        self.measures = {}
         for measure in (
             (data.get("measures", {}) or {}).get("component", {}) or {}
         ).get("measures", []) or []:
