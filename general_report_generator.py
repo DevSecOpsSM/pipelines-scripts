@@ -333,7 +333,7 @@ class GeneralReport(SMReportBase):
     # ── Construcción ───────────────────────────────────────────────────────
 
     def build(self):
-        self.load()
+        self.run_load()
 
         doc = SimpleDocTemplate(
             self.pdf_path,

@@ -20,33 +20,23 @@ from collections import defaultdict
 
 from sm_report_style import SMReportBase, standard_cli
 
-# Criterio institucional de severidad para checks sin severidad nativa.
-# Checkov OSS no expone `severity` (es exclusivo de Prisma Cloud), por lo que se
-# aplica esta homologación documentada en lugar de dejar todo "SIN CLASIFICAR".
-SEVERITY_BY_PREFIX = {
-    "CKV_SECRET": "CRITICAL",
-    "CKV_DOCKER": "MEDIUM",
-    "CKV_K8S": "HIGH",
-    "CKV_AWS": "HIGH",
-    "CKV_AZURE": "HIGH",
-    "CKV_GCP": "HIGH",
-    "CKV2": "MEDIUM",
-    "CKV": "MEDIUM",
-}
+# Severidad por defecto de un control fallido sin severidad nativa.
+#
+# La edición open source de Checkov no publica `severity` (es exclusivo de
+# Prisma Cloud). El workflow gemelo sec-iac-terraform.yml de GitHub Actions
+# asume ALTA en ese caso, y aquí se replica ese criterio: si los dos motores
+# clasificaran distinto, el mismo control fallido caería en SLA distintos
+# (7 frente a 30 días) según qué pipeline lo reportara.
+DEFAULT_SEVERITY = "HIGH"
 
 
 def derive_severity(check_id: str, native) -> str:
-    """Usa la severidad nativa si existe; si no, la deriva del prefijo del check."""
+    """Usa la severidad nativa si existe; si no, aplica la de por defecto."""
     if native:
         if isinstance(native, dict):
-            return native.get("value", "MEDIUM")
+            return native.get("value", DEFAULT_SEVERITY)
         return str(native)
-
-    cid = str(check_id or "").upper()
-    for prefix, severity in SEVERITY_BY_PREFIX.items():
-        if cid.startswith(prefix):
-            return severity
-    return "MEDIUM"
+    return DEFAULT_SEVERITY
 
 
 class CheckovReport(SMReportBase):
@@ -154,9 +144,10 @@ class CheckovReport(SMReportBase):
                 )
         extra.append(
             "<b>Criterio de severidad:</b> la edición open source de Checkov no publica "
-            "severidad por control. Se aplica la homologación institucional según el "
-            "prefijo del identificador: secretos como crítica, Kubernetes y proveedores "
-            "cloud como alta, Dockerfile y controles generales como media."
+            "severidad por control, por lo que todo control fallido se homologa como "
+            "ALTA. Es el mismo criterio que aplica el análisis de GitHub Actions sobre "
+            "este repositorio: si ambos clasificaran distinto, el mismo control caería "
+            "en plazos de remediación diferentes según qué pipeline lo reportara."
         )
         return super().executive_summary(extra_paragraphs=extra)
 

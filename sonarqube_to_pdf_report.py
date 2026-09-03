@@ -183,6 +183,26 @@ class SonarQubeReport(SMReportBase):
 
     SUMMARY_COL_RATIOS = (0.09, 0.13, 0.26, 0.14, 0.38)
 
+    # Paridad con sec-sonarqube.yml de GitHub Actions.
+    #
+    # Ojo con CRITICAL y MAJOR: la escala de SonarQube no es la institucional.
+    # Un "CRITICAL" de SonarQube suele ser un code smell de mantenibilidad
+    # (complejidad cognitiva, literales duplicados), no una vulnerabilidad
+    # explotable. Homologarlo a CRÍTICA lo metería en el SLA de 24 horas junto
+    # a los secretos expuestos y desvirtuaría la priorización. Actions ya lo
+    # resuelve bajando un nivel, y aquí se replica ese criterio.
+    #
+    # HOTSPOT es una clave interna: los security hotspots se cuentan como ALTA
+    # con independencia de su probabilidad, igual que en Actions.
+    SEVERITY_MAP = {
+        "BLOCKER": "CRITICAL",
+        "CRITICAL": "HIGH",
+        "MAJOR": "MEDIUM",
+        "MINOR": "LOW",
+        "INFO": "INFO",
+        "HOTSPOT": "HIGH",
+    }
+
     def load(self):
         data = self.read_json()
         if data is None:
@@ -283,7 +303,11 @@ class SonarQubeReport(SMReportBase):
             file_path = component.split(":", 1)[-1] if ":" in component else component
 
             self.findings.append({
-                "severity": hotspot.get("vulnerabilityProbability", "MEDIUM"),
+                # Clave interna: todo hotspot cuenta como ALTA (paridad con
+                # Actions). La probabilidad nativa se conserva aparte para que
+                # el detalle del hallazgo la muestre sin alterar el conteo.
+                "severity": "HOTSPOT",
+                "probabilidad": hotspot.get("vulnerabilityProbability", ""),
                 "kind": "Security Hotspot",
                 "rule": hotspot.get("ruleKey", ""),
                 "location": f"{file_path}:{hotspot.get('line', 'N/D')}",
@@ -380,8 +404,12 @@ class SonarQubeReport(SMReportBase):
         ]
 
     def finding_detail_blocks(self, finding):
+        nativa = finding.get("severity", "")
+        if nativa == "HOTSPOT":
+            prob = finding.get("probabilidad") or "no informada"
+            nativa = f"Security Hotspot (probabilidad de explotación: {prob})"
         blocks = [
-            ("Severidad", finding.get("severity", ""), False),
+            ("Severidad reportada por SonarQube", nativa, False),
             ("Tipo", finding.get("kind", ""), False),
             ("Regla", finding.get("rule", ""), True),
             ("Archivo", finding.get("file", ""), True),

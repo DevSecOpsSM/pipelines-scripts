@@ -275,6 +275,36 @@ def split_long_text(value, chunk_size=CHUNK_SIZE):
     return chunks
 
 
+# Raíces donde el Jenkinsfile deja el código dentro de cada contenedor. Los
+# motores que corren en Docker reportan sus rutas respecto de estas raíces
+# ("/scan/src/main.go"), y KICS incluso en forma relativa ("../../scan/docs/x").
+# Sin normalizar, el reporte entrega al desarrollador rutas que no existen en su
+# repositorio y que no puede abrir ni buscar.
+CONTAINER_SCAN_ROOTS = ("/scan", "/workspace/src", "/tmp/src", "/src")
+
+# Claves de un hallazgo que contienen rutas de archivo.
+PATH_KEYS = ("file", "location", "target", "file_path", "caller_file")
+
+
+def normalize_path(value) -> str:
+    """Traduce una ruta del contenedor a la ruta real dentro del repositorio."""
+    text = str(value or "").replace("\\", "/")
+    if not text:
+        return text
+
+    # "../../scan/docs/x" → "/scan/docs/x"
+    text = re.sub(r"^(?:\.\./)+", "/", text)
+
+    for root in CONTAINER_SCAN_ROOTS:
+        if text == root:
+            return "."
+        if text.startswith(root + "/"):
+            return text[len(root) + 1:]
+
+    # Checkov emite "/Dockerfile" relativo a la raíz escaneada.
+    return text[1:] if text.startswith("/") else text
+
+
 def normalize_severity(raw) -> str:
     """Normaliza cualquier etiqueta de severidad nativa a la escala institucional."""
     if raw is None:
@@ -1107,6 +1137,44 @@ class SMReportBase:
     def load(self):
         raise NotImplementedError
 
+    def run_load(self):
+        """
+        Ejecuta `load()` y normaliza las rutas de los hallazgos.
+
+        Punto único por el que deben pasar todos los consumidores: los motores
+        que corren en contenedor reportan rutas relativas a la raíz de escaneo
+        del contenedor, y el reporte debe mostrar la ruta tal como existe en el
+        repositorio del desarrollador.
+        """
+        self.load()
+
+        for finding in self.findings:
+            for key in PATH_KEYS:
+                if key in finding and finding[key]:
+                    original = str(finding[key])
+                    # Se conserva el sufijo ":linea" al normalizar la ubicación.
+                    if key == "location" and ":" in original:
+                        head, _, tail = original.rpartition(":")
+                        if head:
+                            finding[key] = f"{normalize_path(head)}:{tail}"
+                            continue
+                    finding[key] = normalize_path(original)
+
+        # Las tablas de "hallazgos por archivo" se agrupan por la ruta cruda que
+        # devolvió el motor, así que también hay que normalizarlas. Dos rutas que
+        # colapsan en la misma tras normalizar se suman en una sola fila.
+        for label, data in list(self.extra_stats.items()):
+            if not isinstance(data, dict):
+                continue
+            agrupado = {}
+            for clave, valor in data.items():
+                normalizada = normalize_path(clave)
+                if isinstance(valor, int):
+                    agrupado[normalizada] = agrupado.get(normalizada, 0) + valor
+                else:
+                    agrupado[normalizada] = valor
+            self.extra_stats[label] = agrupado
+
     def read_json(self):
         """Lee el JSON nativo tolerando archivo ausente, vacío o corrupto."""
         import json
@@ -1125,7 +1193,7 @@ class SMReportBase:
 
     def build(self):
         try:
-            self.load()
+            self.run_load()
         except Exception as exc:
             self.load_error = self.load_error or f"error de parseo ({exc})"
             self.findings = []

@@ -89,7 +89,7 @@ def load_all(base_dir, repo_name, branch_name="", build_number="0",
         generator = cls(path, os.devnull, **kwargs)
 
         try:
-            generator.load()
+            generator.run_load()
         except Exception as exc:
             generator.load_error = generator.load_error or f"error de parseo ({exc})"
             generator.findings = []
