@@ -29,6 +29,7 @@ import base64
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
@@ -70,21 +71,45 @@ RATING_LETTER = {"1.0": "A", "2.0": "B", "3.0": "C", "4.0": "D", "5.0": "E"}
 # DESCARGA DESDE LA API
 # ════════════════════════════════════════════════════════════════════════════
 
-def _api_get(sonar_url, token, path, default):
-    """GET autenticado contra la API de SonarQube; nunca lanza excepción."""
+# Consultas que fallaron durante la descarga. Si alguna de las que aportan
+# hallazgos no responde, el reporte NO puede presentarse como "sin hallazgos":
+# se marca como no evaluado, porque un cero por timeout es indistinguible de un
+# cero real para quien lee el PDF.
+_FAILED_QUERIES = []
+
+
+def _api_get(sonar_url, token, path, default, critical=False, retries=2):
+    """
+    GET autenticado contra la API de SonarQube; nunca lanza excepción.
+
+    `critical` marca las consultas cuyo fallo invalida el reporte completo.
+    """
     url = f"{sonar_url.rstrip('/')}/api/{path}"
     auth = base64.b64encode(f"{token}:".encode()).decode()
     request = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
-    try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            return json.loads(response.read().decode("utf-8", errors="replace"))
-    except Exception as exc:
-        print(f"[SonarQube] No se pudo consultar {path}: {exc}")
-        return default
+
+    last_error = None
+    for intento in range(1, retries + 2):
+        try:
+            with urllib.request.urlopen(request, timeout=120) as response:
+                return json.loads(response.read().decode("utf-8", errors="replace"))
+        except Exception as exc:
+            last_error = exc
+            if intento <= retries:
+                print(f"[SonarQube] Reintentando {path.split('?')[0]} "
+                      f"(intento {intento}): {exc}")
+                time.sleep(5 * intento)
+
+    print(f"[SonarQube] No se pudo consultar {path}: {last_error}")
+    if critical:
+        _FAILED_QUERIES.append(f"{path.split('?')[0]} ({last_error})")
+    return default
 
 
 def fetch_consolidated(sonar_url, token, project_key):
     """Une los cuatro endpoints de SonarQube en un único documento JSON."""
+    _FAILED_QUERIES.clear()
+
     measures = _api_get(
         sonar_url, token,
         f"measures/component?component={project_key}&metricKeys={METRIC_KEYS}",
@@ -100,6 +125,7 @@ def fetch_consolidated(sonar_url, token, project_key):
             f"&types=BUG,VULNERABILITY,CODE_SMELL&ps=500&p={page}"
             f"&s=SEVERITY&asc=false&additionalFields=_all",
             {"issues": []},
+            critical=True,
         )
         batch = payload.get("issues", []) or []
         issues.extend(batch)
@@ -111,6 +137,7 @@ def fetch_consolidated(sonar_url, token, project_key):
         sonar_url, token,
         f"hotspots/search?projectKey={project_key}&ps=500",
         {"hotspots": []},
+        critical=True,
     )
     quality_gate = _api_get(
         sonar_url, token,
@@ -118,7 +145,7 @@ def fetch_consolidated(sonar_url, token, project_key):
         {},
     )
 
-    return {
+    consolidated = {
         "projectKey": project_key,
         "sonarUrl": sonar_url,
         "measures": measures,
@@ -126,6 +153,17 @@ def fetch_consolidated(sonar_url, token, project_key):
         "hotspots": hotspots.get("hotspots", []) or [],
         "qualityGate": quality_gate,
     }
+
+    # Un cero por timeout se lee igual que un cero real en el PDF. Si alguna
+    # consulta de hallazgos falló, el reporte se marca como no evaluado.
+    if _FAILED_QUERIES:
+        consolidated["scanError"] = (
+            "No se pudieron descargar los resultados desde la API de SonarQube: "
+            + "; ".join(_FAILED_QUERIES)
+            + ". La ausencia de hallazgos NO significa que el codigo este limpio."
+        )
+
+    return consolidated
 
 
 # ════════════════════════════════════════════════════════════════════════════

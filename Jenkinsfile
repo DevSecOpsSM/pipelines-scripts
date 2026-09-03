@@ -90,6 +90,13 @@ pipeline {
         DC_VERSION        = '11.1.0'
         SONAR_SCANNER_VER = '6.2.1.4610'
         JQ_VERSION        = 'jq-1.7.1'
+
+        // Tiempo máximo de espera a que el Compute Engine de SonarQube procese
+        // el análisis. Si se agota, la etapa se marca NO EVALUADO en lugar de
+        // reportar cero hallazgos. Subir este valor no acelera nada: si el
+        // servidor tarda de forma sistemática, el cuello está en la memoria
+        // asignada a SONAR_CE_JAVAADDITIONALOPTS.
+        SONAR_WAIT_SECONDS = '600'
     }
 
     stages {
@@ -793,16 +800,37 @@ docker_scan() {
                     sh '''
                         set +e
                         # Espera a que el Compute Engine procese el análisis.
+                        #
+                        # El bucle se limita por TIEMPO y no por número de vueltas:
+                        # cuando el servidor va lento cada consulta puede tardar
+                        # decenas de segundos, así que "60 intentos" no acota nada
+                        # (en el build #11 se tradujo en 18 minutos de espera).
+                        # --max-time acota además cada consulta individual.
                         TASK_FILE="${SRC_DIR}/.scannerwork/report-task.txt"
+                        CE_STATUS="NO_TASK"
+                        DEADLINE=$(( $(date +%s) + SONAR_WAIT_SECONDS ))
+
                         if [ -f "$TASK_FILE" ]; then
                             TASK_URL=$(grep ceTaskUrl "$TASK_FILE" | cut -d'=' -f2-)
-                            for i in $(seq 1 60); do
-                                STATUS=$(curl -sf -u "${SONAR_TOKEN}:" "$TASK_URL" \
+                            I=0
+                            while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+                                I=$((I + 1))
+                                CE_STATUS=$(curl -sf --max-time 20 -u "${SONAR_TOKEN}:" "$TASK_URL" \
                                     | "${WORKSPACE}/tools/jq" -r '.task.status' 2>/dev/null)
-                                echo "[$i/60] SonarQube: ${STATUS:-PENDING}"
-                                case "$STATUS" in SUCCESS|FAILED|CANCELED) break ;; esac
+                                REMAIN=$(( DEADLINE - $(date +%s) ))
+                                echo "[intento $I · quedan ${REMAIN}s] SonarQube: ${CE_STATUS:-SIN_RESPUESTA}"
+                                case "$CE_STATUS" in SUCCESS|FAILED|CANCELED) break ;; esac
                                 sleep 5
                             done
+                        fi
+
+                        # Solo un SUCCESS del Compute Engine autoriza a consultar la
+                        # API. Sin esto, una tarea que sigue IN_PROGRESS deja pasar
+                        # un reporte de 0 hallazgos que se lee como "código limpio".
+                        if [ "$CE_STATUS" != "SUCCESS" ]; then
+                            echo "SonarQube: el análisis no terminó de procesarse (estado: ${CE_STATUS})."
+                            echo "No se consultarán resultados: se marcará como NO EVALUADO."
+                            rm -f "${WORKSPACE}/.sonar_scan_ok"
                         fi
 
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_SonarQube"
@@ -815,7 +843,10 @@ docker_scan() {
                         if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ]; then
                             echo "SonarQube: sin análisis válido en esta corrida."
                             echo "Se OMITE la descarga para no reportar datos de un análisis anterior."
-                            printf '%s' '{"projectKey":"","sonarUrl":"","measures":{},"issues":[],"hotspots":[],"qualityGate":{},"scanError":"El escaneo de SonarQube no se completó en esta ejecución; no hay datos atribuibles a este commit."}' \
+                            printf '%s%s%s' \
+                                '{"projectKey":"","sonarUrl":"","measures":{},"issues":[],"hotspots":[],"qualityGate":{},"scanError":"El analisis de SonarQube no se completo en esta ejecucion (estado del Compute Engine: ' \
+                                "${CE_STATUS}" \
+                                '). No hay datos atribuibles a este commit; la ausencia de hallazgos NO significa que el codigo este limpio."}' \
                                 > "${OUT}/${REPO_NAME}_SonarQube_Report.json"
                         fi
 
