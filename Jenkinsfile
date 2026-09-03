@@ -1,41 +1,3 @@
-// ═══════════════════════════════════════════════════════════════════════════════
-// PIPELINE DEVSECOPS — DOUBLE CHECK POST-MERGE · CIBERSEGURIDAD SIMÓN MOVILIDAD
-// ═══════════════════════════════════════════════════════════════════════════════
-//
-// Gemelo del pipeline de GitHub Actions (repositorio pipelines-centrales).
-// Actions valida el Pull Request; esta pipeline revalida sobre `main` después
-// del merge y emite la evidencia formal de deuda técnica.
-//
-// OCHO MOTORES:
-//   Semgrep · Gitleaks · Trivy · OWASP Dependency-Check
-//   KICS · Checkov · Hadolint · SonarQube
-//
-// Este archivo está pensado para PEGARSE directamente en el campo "Pipeline
-// script" de una tarea de Jenkins. Todo recurso externo (scripts de reporte,
-// logo, plantillas) se descarga en tiempo de ejecución desde el repositorio
-// central de scripts, por lo que NO requiere archivos en el repo escaneado.
-//
-// SALIDA (artefactos de Jenkins):
-//   {REPO}_Cybersecurity_Reports/
-//       {REPO}_KICS/              json · html · sarif
-//       {REPO}_Dependency_Check/  json · html · sarif
-//       {REPO}_Trivy/             json · html · sarif
-//       {REPO}_Checkov/           json · sarif
-//       {REPO}_Gitleaks/          json · sarif
-//       {REPO}_Hadolint/          json · sarif
-//       {REPO}_Semgrep/           json · sarif
-//       {REPO}_SonarQube/         json
-//       {REPO}_Reports/           9 PDF (8 por motor + consolidado)
-//
-// CODIFICACIÓN DE DOCUMENTOS:
-//   SM-CYBER-{REPO_NAME}-{MOTOR}-{BUILD_NUMBER}
-//
-// EXCLUSIONES (aplicadas de forma homogénea en los ocho motores):
-//   devsecops/ · Jenkinsfile · .github/workflows/ · el propio directorio de
-//   reportes · node_modules · vendor · .venv · dist · build · target · .git
-//   Esto evita que la pipeline se reporte a sí misma dentro de los resultados.
-// ═══════════════════════════════════════════════════════════════════════════════
-
 pipeline {
     agent any
 
@@ -457,44 +419,68 @@ docker_scan() {
                         . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Trivy"
 
+                        # UN SOLO escaneo; los otros dos formatos se derivan de su
+                        # JSON con `trivy convert`. Antes se escaneaba tres veces
+                        # el mismo código —una por formato— y eso costaba 350 s de
+                        # los 628 s del pipeline. Además, tres escaneos separados
+                        # pueden diferir entre sí si la base de vulnerabilidades se
+                        # actualiza entre uno y otro: derivando del mismo JSON, los
+                        # tres artefactos describen exactamente el mismo análisis.
                         # --scanners vuln,secret,misconfig iguala la cobertura de
                         # Actions (antes Jenkins usaba solo vuln y era ciego a
                         # secretos y misconfiguración detectados por Trivy).
-                        run_trivy() {
-                            docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
-                                fs /scan \
-                                --scanners vuln,secret,misconfig \
-                                --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN \
-                                --skip-dirs /scan/devsecops \
-                                --skip-dirs /scan/.github \
-                                --skip-dirs /scan/node_modules \
-                                --skip-dirs /scan/vendor \
-                                --skip-dirs /scan/.venv \
-                                --skip-dirs /scan/dist \
-                                --skip-dirs /scan/build \
-                                --skip-dirs /scan/target \
-                                --skip-files /scan/Jenkinsfile \
-                                --format "$1" \
-                                --output "/out/$2" \
-                                --timeout 15m 2>&1 | tail -6
-                        }
-
-                        run_trivy json  "${REPO_NAME}_Trivy_Report.json"
-                        run_trivy sarif "${REPO_NAME}_Trivy_Report.sarif"
-
-                        # HTML con la plantilla oficial de Aqua. La plantilla se
-                        # copia dentro del contenedor junto con el código.
-                        curl -sSL -o "${SRC_DIR}/.trivy-html.tpl" \
-                            https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl
                         docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
-                            fs /scan --scanners vuln,secret,misconfig \
-                            --skip-dirs /scan/devsecops --skip-dirs /scan/.github \
-                            --skip-dirs /scan/node_modules --skip-dirs /scan/vendor \
+                            fs /scan \
+                            --scanners vuln,secret,misconfig \
+                            --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN \
+                            --skip-dirs /scan/devsecops \
+                            --skip-dirs /scan/.github \
+                            --skip-dirs /scan/node_modules \
+                            --skip-dirs /scan/vendor \
+                            --skip-dirs /scan/.venv \
+                            --skip-dirs /scan/dist \
+                            --skip-dirs /scan/build \
+                            --skip-dirs /scan/target \
                             --skip-files /scan/Jenkinsfile \
-                            --format template --template "@/scan/.trivy-html.tpl" \
-                            --output "/out/${REPO_NAME}_Trivy_Report.html" \
-                            --timeout 15m >/dev/null 2>&1
-                        rm -f "${SRC_DIR}/.trivy-html.tpl"
+                            --format json \
+                            --output "/out/${REPO_NAME}_Trivy_Report.json" \
+                            --timeout 15m 2>&1 | tail -6
+
+                        # Para convertir, el JSON y la plantilla viajan al
+                        # contenedor junto con el código (docker_scan copia SRC_DIR).
+                        if [ -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ]; then
+                            cp "${OUT}/${REPO_NAME}_Trivy_Report.json" \
+                               "${SRC_DIR}/.trivy-results.json"
+                            curl -sSL -o "${SRC_DIR}/.trivy-html.tpl" \
+                                https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl
+
+                            docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
+                                convert --format sarif \
+                                --output "/out/${REPO_NAME}_Trivy_Report.sarif" \
+                                /scan/.trivy-results.json 2>&1 | tail -4
+
+                            docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
+                                convert --format template --template "@/scan/.trivy-html.tpl" \
+                                --output "/out/${REPO_NAME}_Trivy_Report.html" \
+                                /scan/.trivy-results.json 2>&1 | tail -4
+
+                            rm -f "${SRC_DIR}/.trivy-results.json" "${SRC_DIR}/.trivy-html.tpl"
+
+                            # Respaldo: si `convert` no está disponible en esta
+                            # versión de Trivy, se vuelve al escaneo por formato.
+                            if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report.sarif" ]; then
+                                echo "trivy convert no produjo SARIF; se repite el escaneo."
+                                docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
+                                    fs /scan --scanners vuln,secret,misconfig \
+                                    --severity CRITICAL,HIGH,MEDIUM,LOW,UNKNOWN \
+                                    --skip-dirs /scan/devsecops --skip-dirs /scan/.github \
+                                    --skip-dirs /scan/node_modules --skip-dirs /scan/vendor \
+                                    --skip-files /scan/Jenkinsfile \
+                                    --format sarif \
+                                    --output "/out/${REPO_NAME}_Trivy_Report.sarif" \
+                                    --timeout 15m >/dev/null 2>&1
+                            fi
+                        fi
 
                         if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ]; then
                             echo "ADVERTENCIA: Trivy no produjo resultados."
@@ -794,32 +780,49 @@ docker_scan() {
                         export PATH="$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}/bin:$PATH"
 
                         cd "${SRC_DIR}"
-                        rm -rf .scannerwork
 
+                        # Reintentos: el escaneo se pierde por causas transitorias
+                        # del servidor con frecuencia observable —un "Socket closed"
+                        # a mitad de la subida basta para quedarse sin analisis en
+                        # esa corrida—. Un solo intento deja el motor mudo aunque el
+                        # codigo este perfectamente analizable.
+                        #
                         # NO se usa sonar.branch.name: el análisis de ramas exige
                         # Developer Edition y en Community Build aborta el escaneo
                         # entero ("Validation of project failed"). Para no pisar los
                         # resultados que Actions publica desde la rama de corrección,
                         # el double check escribe en su propio projectKey.
-                        sonar-scanner \
-                            -Dsonar.projectKey="${SONAR_PROJECT_KEY}" \
-                            -Dsonar.projectName="${SONAR_PROJECT_KEY}" \
-                            -Dsonar.projectVersion="${BUILD_NUMBER}" \
-                            -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
-                            -Dsonar.token="${SONAR_TOKEN}" \
-                            -Dsonar.sources=. \
-                            -Dsonar.sourceEncoding=UTF-8 \
-                            -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/dist/**,**/build/**,**/target/**,**/*.min.js,**/*.min.css,**/coverage/**" \
-                            -Dsonar.qualitygate.wait=false 2>&1 | tail -20
+                        rm -f "${WORKSPACE}/.sonar_scan_ok"
+                        INTENTO=1
+                        while [ "$INTENTO" -le 3 ]; do
+                            echo "── SonarQube: intento ${INTENTO} de 3 ──"
+                            rm -rf .scannerwork
 
-                        # .scannerwork/report-task.txt solo existe si el escaneo se
-                        # envió al servidor. Su ausencia es la señal de que ESTA
-                        # corrida no analizó nada.
-                        if [ -f .scannerwork/report-task.txt ]; then
-                            echo "OK" > "${WORKSPACE}/.sonar_scan_ok"
-                        else
-                            rm -f "${WORKSPACE}/.sonar_scan_ok"
-                            echo "ERROR: el escaneo de SonarQube no se completó en esta corrida."
+                            sonar-scanner \
+                                -Dsonar.projectKey="${SONAR_PROJECT_KEY}" \
+                                -Dsonar.projectName="${SONAR_PROJECT_KEY}" \
+                                -Dsonar.projectVersion="${BUILD_NUMBER}" \
+                                -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
+                                -Dsonar.token="${SONAR_TOKEN}" \
+                                -Dsonar.sources=. \
+                                -Dsonar.sourceEncoding=UTF-8 \
+                                -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/dist/**,**/target/**,**/build/**,**/*.min.js,**/*.min.css,**/coverage/**" \
+                                -Dsonar.qualitygate.wait=false 2>&1 | tail -20
+
+                            # report-task.txt solo existe si el escaneo llego al
+                            # servidor: es la senal de que ESTA corrida analizo algo.
+                            if [ -f .scannerwork/report-task.txt ]; then
+                                echo "OK" > "${WORKSPACE}/.sonar_scan_ok"
+                                break
+                            fi
+
+                            echo "SonarQube: el intento ${INTENTO} no se completó."
+                            INTENTO=$((INTENTO + 1))
+                            [ "$INTENTO" -le 3 ] && sleep 20
+                        done
+
+                        if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ]; then
+                            echo "ERROR: el escaneo de SonarQube no se completó tras 3 intentos."
                         fi
                         exit 0
                     '''
