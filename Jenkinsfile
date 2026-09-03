@@ -275,83 +275,62 @@ docker_scan() {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                         set +e
-                        echo "Instalando Semgrep ${SEMGREP_VERSION}..."
-                        # setuptools es obligatorio: Python 3.12+ ya no lo trae de
-                        # serie y una dependencia de Semgrep (opentelemetry) importa
-                        # pkg_resources, que vive dentro de setuptools. Sin él,
-                        # Semgrep instala bien pero revienta al arrancar con
-                        # "ModuleNotFoundError: No module named 'pkg_resources'".
-                        python3 -m pip install --quiet --break-system-packages \
-                            setuptools "semgrep==${SEMGREP_VERSION}" 2>/dev/null || \
-                        python3 -m pip install --quiet \
-                            setuptools "semgrep==${SEMGREP_VERSION}"
-
-                        # pip instala el ejecutable en ~/.local/bin, que no suele
-                        # estar en el PATH del agente. Sin esto el stage imprime
-                        # "semgrep: not found" y el pipeline reporta 0 hallazgos
-                        # como si el análisis hubiera pasado limpio.
-                        export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
-
-                        # Se comprueba que ARRANQUE, no solo que exista: un binario
-                        # presente pero que falla al importar sus dependencias
-                        # produciría 0 hallazgos sin que nadie lo note.
-                        if semgrep --version >/dev/null 2>&1; then
-                            SEMGREP="semgrep"
-                        elif python3 -m semgrep --version >/dev/null 2>&1; then
-                            SEMGREP="python3 -m semgrep"
-                        else
-                            echo "ERROR: Semgrep no arranca en este agente. El análisis SAST NO se ejecutó."
-                            semgrep --version 2>&1 | tail -5
-                            echo '{"results":[],"errors":[{"message":"Semgrep no pudo ejecutarse en el agente; el analisis SAST no se realizo"}],"version":"0"}' \
-                                > "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep/${REPO_NAME}_Semgrep_Report.json"
-                            exit 0
-                        fi
-                        echo "Semgrep disponible como: ${SEMGREP}"
-
+                        # -f desactiva el globbing: los patrones --exclude=*.min.js
+                        # deben llegar literales a Semgrep, no expandidos por el shell.
+                        set -f
+                        . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep"
-                        cd "${SRC_DIR}"
 
-                        # Mismos rulesets que sec-sast.yml en GitHub Actions.
-                        ${SEMGREP} scan \
-                            --config p/owasp-top-ten \
-                            --config p/secrets \
-                            --config p/ci \
-                            --config p/golang \
-                            --config p/gosec \
-                            --config p/security-audit \
-                            --config p/r2c-security-audit \
-                            --config p/insecure-transport \
-                            --exclude=devsecops \
-                            --exclude=Jenkinsfile \
-                            --exclude=.github \
-                            --exclude=.git \
-                            --exclude=node_modules \
-                            --exclude=vendor \
-                            --exclude=.venv \
-                            --exclude=venv \
-                            --exclude=dist \
-                            --exclude=build \
-                            --exclude=target \
-                            --exclude='*.min.js' \
-                            --exclude='*.min.css' \
-                            --json --output "${OUT}/${REPO_NAME}_Semgrep_Report.json" \
-                            --timeout 300 --max-memory 4000 . 2>&1 | tail -20
+                        # Semgrep corre en contenedor, igual que los otros motores.
+                        # Instalado con pip sobre el agente reventaba al arrancar
+                        # ("No module named 'pkg_resources'"): el agente trae Python
+                        # 3.13, que ya no incluye setuptools, y una dependencia de
+                        # Semgrep lo necesita. La imagen oficial trae su propio
+                        # intérprete y elimina esa fragilidad.
+                        RULES="--config p/owasp-top-ten --config p/secrets --config p/ci \
+                               --config p/golang --config p/gosec --config p/security-audit \
+                               --config p/r2c-security-audit --config p/insecure-transport"
+                        EXCL="--exclude=devsecops --exclude=Jenkinsfile --exclude=.github \
+                              --exclude=.git --exclude=node_modules --exclude=vendor \
+                              --exclude=.venv --exclude=venv --exclude=dist \
+                              --exclude=build --exclude=target \
+                              --exclude=*.min.js --exclude=*.min.css"
 
-                        # SARIF para consumo por IA / automatización
-                        ${SEMGREP} scan \
-                            --config p/owasp-top-ten --config p/secrets --config p/ci \
-                            --config p/golang --config p/gosec --config p/security-audit \
-                            --config p/r2c-security-audit --config p/insecure-transport \
-                            --exclude=devsecops --exclude=Jenkinsfile --exclude=.github \
-                            --exclude=.git --exclude=node_modules --exclude=vendor \
-                            --exclude=.venv --exclude=venv --exclude=dist \
-                            --exclude=build --exclude=target \
-                            --sarif --output "${OUT}/${REPO_NAME}_Semgrep_Report.sarif" \
-                            --timeout 300 --max-memory 4000 . >/dev/null 2>&1
+                        docker_scan "semgrep/semgrep:${SEMGREP_VERSION}" "$OUT" /out \
+                            semgrep scan $RULES $EXCL \
+                            --json --output "/out/${REPO_NAME}_Semgrep_Report.json" \
+                            --timeout 300 --max-memory 4000 /scan 2>&1 | tail -12
 
-                        [ -s "${OUT}/${REPO_NAME}_Semgrep_Report.json" ] || \
-                            echo '{"results":[],"errors":[],"version":"0"}' \
-                            > "${OUT}/${REPO_NAME}_Semgrep_Report.json"
+                        docker_scan "semgrep/semgrep:${SEMGREP_VERSION}" "$OUT" /out \
+                            semgrep scan $RULES $EXCL \
+                            --sarif --output "/out/${REPO_NAME}_Semgrep_Report.sarif" \
+                            --timeout 300 --max-memory 4000 /scan >/dev/null 2>&1
+
+                        # Respaldo: si la imagen no está disponible se intenta con
+                        # pip, incluyendo setuptools para cubrir pkg_resources.
+                        if [ ! -s "${OUT}/${REPO_NAME}_Semgrep_Report.json" ]; then
+                            echo "Semgrep en contenedor no produjo salida; intentando con pip..."
+                            python3 -m pip install --quiet --break-system-packages \
+                                setuptools "semgrep==${SEMGREP_VERSION}" >/dev/null 2>&1
+                            export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+                            if semgrep --version >/dev/null 2>&1; then
+                                cd "${SRC_DIR}"
+                                semgrep scan $RULES $EXCL \
+                                    --json --output "${OUT}/${REPO_NAME}_Semgrep_Report.json" \
+                                    --timeout 300 --max-memory 4000 . 2>&1 | tail -12
+                                semgrep scan $RULES $EXCL \
+                                    --sarif --output "${OUT}/${REPO_NAME}_Semgrep_Report.sarif" \
+                                    --timeout 300 --max-memory 4000 . >/dev/null 2>&1
+                            fi
+                        fi
+
+                        if [ -s "${OUT}/${REPO_NAME}_Semgrep_Report.json" ]; then
+                            echo "Semgrep OK: $(wc -c < "${OUT}/${REPO_NAME}_Semgrep_Report.json") bytes"
+                        else
+                            echo "ERROR: Semgrep no se ejecutó. El análisis SAST NO se realizó."
+                            echo '{"results":[],"errors":[{"message":"Semgrep no pudo ejecutarse; el analisis SAST no se realizo en esta corrida"}],"version":"0"}' \
+                                > "${OUT}/${REPO_NAME}_Semgrep_Report.json"
+                        fi
                         exit 0
                     '''
                 }
@@ -576,31 +555,46 @@ docker_scan() {
                         . "${WORKSPACE}/tools/dockerscan.sh"
                         OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_KICS"
 
-                        # --output-name SIN puntos: con un nombre como
-                        # "SimonMobility.Platform.Back.SimonPayment_KICS_Report",
-                        # KICS interpreta el texto tras el último punto como
-                        # extensión y no llega a escribir el JSON, aunque el
-                        # escaneo sí encuentre hallazgos. Se usa un nombre simple
-                        # y se renombra después.
+                        # KICS escribe el HTML y el SARIF pero NO el JSON cuando se
+                        # le piden los tres formatos a la vez (verificado: el
+                        # escaneo reporta 1612 hallazgos, "Generating Reports:
+                        # Done", y en /out solo aparecen .html y .sarif).
+                        #
+                        # Por eso el JSON —única entrada del Quality Gate y de los
+                        # PDF— se pide en una invocación propia, con nombre simple
+                        # y sin puntos, igual que hacía la pipeline anterior.
                         docker_scan "checkmarx/kics:${KICS_VERSION}" "$OUT" /out \
                             scan --path /scan \
                             --exclude-paths "/scan/devsecops,/scan/Jenkinsfile,/scan/.github,/scan/node_modules,/scan/vendor,/scan/dist,/scan/build,/scan/target" \
-                            --report-formats "json,html,sarif" \
+                            --report-formats "json" \
                             --output-path /out \
                             --output-name "kics-report" \
                             --ignore-on-exit results 2>&1 | tail -14
 
+                        echo "Tras el pase JSON, /out contiene: $(ls -A "$OUT" | tr '\\n' ' ')"
+
+                        # Segundo pase para los formatos de presentación.
+                        docker_scan "checkmarx/kics:${KICS_VERSION}" "$OUT" /out \
+                            scan --path /scan \
+                            --exclude-paths "/scan/devsecops,/scan/Jenkinsfile,/scan/.github,/scan/node_modules,/scan/vendor,/scan/dist,/scan/build,/scan/target" \
+                            --report-formats "html,sarif" \
+                            --output-path /out \
+                            --output-name "kics-report" \
+                            --ignore-on-exit results >/dev/null 2>&1
+
                         cd "$OUT"
                         echo "Archivos devueltos por KICS: $(ls -A . | tr '\\n' ' ')"
+
                         for EXT in json html sarif; do
                             DEST="${REPO_NAME}_KICS_Report.${EXT}"
                             if [ -s "kics-report.${EXT}" ]; then
                                 mv -f "kics-report.${EXT}" "$DEST"
-                            else
-                                # Red de seguridad: KICS ha cambiado de convención
-                                # entre versiones; se adopta cualquier archivo con
-                                # la extensión esperada antes de darlo por perdido.
-                                CAND=$(ls -1 *."${EXT}" 2>/dev/null | grep -v "^${DEST}$" | head -1)
+                            elif [ ! -s "$DEST" ]; then
+                                # KICS ha cambiado convención de nombres entre
+                                # versiones: se adopta cualquier archivo con la
+                                # extensión esperada antes de darlo por perdido.
+                                CAND=$(find . -maxdepth 2 -name "*.${EXT}" -type f -size +0 \
+                                       ! -name "$DEST" 2>/dev/null | head -1)
                                 [ -n "$CAND" ] && mv -f "$CAND" "$DEST"
                             fi
                         done
@@ -609,6 +603,8 @@ docker_scan() {
                             echo "ADVERTENCIA: KICS no produjo reporte JSON."
                             echo '{"queries":[],"severity_counters":{}}' \
                                 > "${REPO_NAME}_KICS_Report.json"
+                        else
+                            echo "KICS JSON OK: $(wc -c < "${REPO_NAME}_KICS_Report.json") bytes"
                         fi
                         exit 0
                     '''
@@ -693,19 +689,23 @@ docker_scan() {
                         fi
 
                         cd "${SRC_DIR}"
-                        # -iname, no -name: en Linux la búsqueda distingue
-                        # mayúsculas y un archivo llamado "dockerfile" quedaba
-                        # fuera del análisis. Se cubren además las convenciones
-                        # *.dockerfile y Containerfile.
-                        FILES=$(find . \
-                            \\( -iname "Dockerfile" -o -iname "Dockerfile.*" \
-                               -o -iname "*.dockerfile" -o -iname "Containerfile" \\) \
-                            -type f \
+                        # El filtro va por grep y no por -iname agrupado con
+                        # paréntesis: en Linux la búsqueda distingue mayúsculas y
+                        # un archivo llamado "dockerfile" quedaba fuera, pero los
+                        # paréntesis escapados de find chocan con el escapado de
+                        # Groovy dentro del Jenkinsfile. Con grep el patrón viaja
+                        # entre comillas simples y llega intacto al shell.
+                        # Cubre: Dockerfile, dockerfile, Dockerfile.algo,
+                        # algo.dockerfile y Containerfile.
+                        FILES=$(find . -type f \
                             -not -path "./.git/*" \
                             -not -path "./devsecops/*" \
                             -not -path "./.github/*" \
                             -not -path "./node_modules/*" \
-                            -not -path "./vendor/*" | sort)
+                            -not -path "./vendor/*" \
+                            | grep -iE '(^|/)(dockerfile|containerfile)([.-][^/]*)?$|[.]dockerfile$' \
+                            | grep -ivE '[.](md|txt|json|ya?ml|log|bak|orig|tpl|example|sample)$' \
+                            | sort)
 
                         if [ -z "$FILES" ]; then
                             echo "Sin Dockerfiles en el repositorio."
