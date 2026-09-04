@@ -1101,13 +1101,18 @@ else:
     if entry['total']:
         print('-' * 66)
         print("  Principales hallazgos:")
+        # severity_homologada la fija load_all con el mapeo PROPIO de cada
+        # herramienta, que es el mismo con el que se calcularon los conteos de
+        # arriba. Usar la homologación genérica aquí hacía que el listado
+        # contradijera a su propia tabla: SonarQube resumía "ALTA 34" y a
+        # continuación etiquetaba esos mismos hallazgos como CRÍTICA.
+        def sev_de(f):
+            return f.get('severity_homologada') or 'UNKNOWN'
+
         ordered = sorted(entry['findings'],
-                         key=lambda f: SEV_ORDER.index(
-                             __import__('sm_report_style').normalize_severity(
-                                 f.get('severity'))))
+                         key=lambda f: SEV_ORDER.index(sev_de(f)))
         for f in ordered[:10]:
-            sev = __import__('sm_report_style').normalize_severity(f.get('severity'))
-            print(f"    [{SEV_LABEL_ES[sev]:<12}] {str(f.get('rule',''))[:46]:<46} "
+            print(f"    [{SEV_LABEL_ES[sev_de(f)]:<12}] {str(f.get('rule',''))[:46]:<46} "
                   f"{str(f.get('location',''))[:40]}")
         if entry['total'] > 10:
             print(f"    ... y {entry['total'] - 10} hallazgo(s) más en el reporte completo.")
