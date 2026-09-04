@@ -28,11 +28,20 @@ pipeline {
                defaultValue: 'https://github.com/williamromero-web/devsecops_scripts.documentation.git',
                description: 'Repositorio central de scripts de reporte')
         string(name: 'SONAR_PROJECT_KEY_SUFFIX',
-               defaultValue: '-jenkins',
-               description: 'Sufijo del projectKey en SonarQube. Community Build no soporta ' +
-                            'análisis por rama, así que el double check usa su propio proyecto ' +
-                            'para no sobrescribir lo que publica GitHub Actions. Déjalo vacío ' +
-                            'si prefieres compartir el mismo proyecto (la última corrida gana).')
+               defaultValue: '',
+               description: 'Sufijo del projectKey en SonarQube. Vacío = se comparte el ' +
+                            'proyecto con GitHub Actions (la última corrida gana). Un sufijo ' +
+                            'como "-jenkins" da un proyecto propio al double check, pero crea ' +
+                            'un proyecto SIN historial: SonarQube deja de poder comparar contra ' +
+                            'el análisis anterior y su Compute Engine pasa de 5 segundos a ' +
+                            'varios minutos por corrida. Community Build no soporta análisis ' +
+                            'por rama, así que no hay una tercera opción.')
+        string(name: 'SONAR_SCANNER_TOOL',
+               defaultValue: 'SonarQube Scanner 8.1.0.6389',
+               description: 'Nombre del SonarScanner declarado en la configuración global de ' +
+                            'Jenkins. Es el que administra el equipo y el que se sabe compatible ' +
+                            'con el servidor. Si no existe, la etapa descarga la versión fijada ' +
+                            'en SONAR_SCANNER_VER.')
     }
 
     environment {
@@ -50,7 +59,11 @@ pipeline {
         HADOLINT_VERSION  = 'v2.12.0'
         SEMGREP_VERSION   = '1.97.0'
         DC_VERSION        = '11.1.0'
-        SONAR_SCANNER_VER = '6.2.1.4610'
+        // Debe ir a la par del servidor. Un scanner muy anterior contra un
+        // SonarQube reciente aborta la subida con "java.net.SocketException:
+        // Socket closed", como ocurrió en el build #14 con el 6.2.1 frente a
+        // Community Build 26.8. Solo se usa si el tool de Jenkins no existe.
+        SONAR_SCANNER_VER = '8.1.0.6389'
         JQ_VERSION        = 'jq-1.7.1'
 
         // Tiempo máximo de espera a que el Compute Engine de SonarQube procese
@@ -766,18 +779,39 @@ docker_scan() {
         stage('SonarQube · Análisis') {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+                    script {
+                        // Se prefiere el SonarScanner declarado en la configuración
+                        // global de Jenkins: es el que mantiene el equipo y el que
+                        // se sabe compatible con la versión del servidor. Descargar
+                        // uno por nuestra cuenta fue lo que rompió el build #14.
+                        env.SONAR_SCANNER_BIN = ''
+                        try {
+                            env.SONAR_SCANNER_BIN = tool(params.SONAR_SCANNER_TOOL) + '/bin'
+                            echo "SonarScanner administrado por Jenkins: " +
+                                 "${params.SONAR_SCANNER_TOOL}"
+                        } catch (Exception e) {
+                            echo "El tool '${params.SONAR_SCANNER_TOOL}' no está " +
+                                 "configurado en Jenkins (${e.message})."
+                            echo "Se descargará SonarScanner ${env.SONAR_SCANNER_VER}."
+                        }
+                    }
                     sh '''
                         set +e
-                        if [ ! -d "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" ]; then
-                            mkdir -p "$HOME/.sonar"
-                            curl -sSL -o /tmp/sonar-scanner.zip \
-                              "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VER}-linux-x64.zip"
-                            unzip -q -o /tmp/sonar-scanner.zip -d "$HOME/.sonar/"
-                            mv "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}-linux-x64" \
-                               "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" 2>/dev/null
-                            rm -f /tmp/sonar-scanner.zip
+                        if [ -n "${SONAR_SCANNER_BIN}" ] && [ -x "${SONAR_SCANNER_BIN}/sonar-scanner" ]; then
+                            export PATH="${SONAR_SCANNER_BIN}:$PATH"
+                        else
+                            if [ ! -d "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" ]; then
+                                mkdir -p "$HOME/.sonar"
+                                curl -sSL -o /tmp/sonar-scanner.zip \
+                                  "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VER}-linux-x64.zip"
+                                unzip -q -o /tmp/sonar-scanner.zip -d "$HOME/.sonar/"
+                                mv "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}-linux-x64" \
+                                   "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" 2>/dev/null
+                                rm -f /tmp/sonar-scanner.zip
+                            fi
+                            export PATH="$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}/bin:$PATH"
                         fi
-                        export PATH="$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}/bin:$PATH"
+                        echo "Scanner en uso: $(command -v sonar-scanner)"
 
                         cd "${SRC_DIR}"
 
