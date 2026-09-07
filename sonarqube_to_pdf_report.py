@@ -34,7 +34,10 @@ import urllib.error
 import urllib.request
 from collections import defaultdict
 
-from sm_report_style import SMReportBase
+from reportlab.lib.units import inch
+from reportlab.platypus import Paragraph, Spacer, Table
+
+from sm_report_style import SMReportBase, SPACE_AFTER_TABLE, SPACE_BEFORE_TABLE
 
 METRIC_KEYS = (
     "bugs,vulnerabilities,code_smells,security_hotspots,coverage,"
@@ -366,18 +369,17 @@ class SonarQubeReport(SMReportBase):
             self.cell("Estado del Quality Gate (consultado)"),
             self.cell(self.qg_status),
         ])
-        from reportlab.lib.units import inch as _inch
-        table = __import__("reportlab.platypus", fromlist=["Table"]).Table(
-            rows, colWidths=[3.6 * _inch, 2.9 * _inch], repeatRows=1,
-        )
+        table = Table(rows, colWidths=[3.6 * inch, 2.9 * inch], repeatRows=1)
         table.setStyle(self._table_style())
         return table
 
     def severity_section(self):
         elements = super().severity_section()
-        from reportlab.platypus import Paragraph
-        elements.append(Paragraph("Métricas de la instancia SonarQube", self.styles["SMH2"]))
+        elements.append(Paragraph("Métricas de la instancia SonarQube",
+                                  self.styles["SMH2"]))
+        elements.append(Spacer(1, SPACE_BEFORE_TABLE))
         elements.append(self._metrics_table())
+        elements.append(Spacer(1, SPACE_AFTER_TABLE))
         return elements
 
     def executive_summary(self, extra_paragraphs=None):

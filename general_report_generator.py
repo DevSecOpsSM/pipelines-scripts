@@ -29,13 +29,14 @@ import os
 
 from reportlab.lib.units import inch
 from reportlab.platypus import (
-    KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
+    PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table,
 )
 
 from sm_findings_loader import aggregate, load_all
 from sm_report_style import (
-    CVSS_TABLE, PAGE_MARGIN_BOTTOM, PAGE_MARGIN_LEFT, PAGE_MARGIN_RIGHT,
-    PAGE_MARGIN_TOP, SEV_FILL, SEV_ORDER, SMReportBase, NumberedCanvas, esc,
+    CVSS_TABLE, DETAIL_MAX_CHARS, ELLIPSIS, PAGE_MARGIN_BOTTOM, PAGE_MARGIN_LEFT,
+    PAGE_MARGIN_RIGHT, PAGE_MARGIN_TOP, SEV_FILL, SEV_ORDER, SPACE_AFTER_TABLE,
+    SPACE_BEFORE_TABLE, SMReportBase, NumberedCanvas, esc,
 )
 
 
@@ -78,19 +79,19 @@ class GeneralReport(SMReportBase):
 
     # ── Secciones propias del consolidado ──────────────────────────────────
 
-    def toc(self):
-        el = [Paragraph("Contenido", self.styles["SMH1"])]
-        for line in [
-            "1. Resumen ejecutivo",
+    def cover_subtitle(self):
+        return "Consolidado de los ocho motores del pipeline DevSecOps"
+
+    def toc_entries(self):
+        return [
+            "1. Resumen",
             "2. Distribución por severidad y criticidad",
             "3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
             "4. Alcance y cobertura por herramienta",
             "5. Hallazgos consolidados de los ocho motores",
             "6. Plan de remediación por severidad",
             "7. Nota metodológica",
-        ]:
-            el.append(Paragraph(esc(line), self.styles["SMToc"]))
-        return KeepTogether(el)
+        ]
 
     def coverage_section(self):
         el = [
@@ -108,7 +109,8 @@ class GeneralReport(SMReportBase):
 
         rows = [self._head_cells(
             ["Herramienta", "Categoría", "Estado", "Crít.", "Alta", "Media",
-             "Baja", "Info", "Total"]
+             "Baja", "Info", "Total"],
+            dense=True,
         )]
         for entry in self.results:
             counts = entry["counts"]
@@ -118,38 +120,57 @@ class GeneralReport(SMReportBase):
                 estado = "Ejecutada · sin hallazgos"
             else:
                 estado = "Ejecutada · con hallazgos"
+            num = self.styles["SMCellMicroNum"]
             rows.append([
-                self.cell(entry["tool"]),
-                self.cell(entry["category"]),
-                self.cell(estado),
-                self.cell(counts["CRITICAL"]),
-                self.cell(counts["HIGH"]),
-                self.cell(counts["MEDIUM"]),
-                self.cell(counts["LOW"]),
-                self.cell(counts["INFO"]),
-                self.cell(entry["total"]),
+                self.cell(entry["tool"], micro=True),
+                self.cell(entry["category"], micro=True),
+                self.cell(estado, micro=True),
+                Paragraph(str(counts["CRITICAL"]), num),
+                Paragraph(str(counts["HIGH"]), num),
+                Paragraph(str(counts["MEDIUM"]), num),
+                Paragraph(str(counts["LOW"]), num),
+                Paragraph(str(counts["INFO"]), num),
+                Paragraph(str(entry["total"]), num),
             ])
 
         totals = aggregate(self.results)
+        micro = self.styles["SMCellMicro"]
+        num = self.styles["SMCellMicroNum"]
         rows.append([
-            Paragraph("<b>TOTAL</b>", self.styles["SMCell"]),
-            self.cell(""), self.cell(""),
-            Paragraph(f"<b>{totals['CRITICAL']}</b>", self.styles["SMCell"]),
-            Paragraph(f"<b>{totals['HIGH']}</b>", self.styles["SMCell"]),
-            Paragraph(f"<b>{totals['MEDIUM']}</b>", self.styles["SMCell"]),
-            Paragraph(f"<b>{totals['LOW']}</b>", self.styles["SMCell"]),
-            Paragraph(f"<b>{totals['INFO']}</b>", self.styles["SMCell"]),
-            Paragraph(f"<b>{sum(totals.values())}</b>", self.styles["SMCell"]),
+            Paragraph("<b>TOTAL</b>", micro),
+            self.cell("", micro=True), self.cell("", micro=True),
+            Paragraph(f"<b>{totals['CRITICAL']}</b>", num),
+            Paragraph(f"<b>{totals['HIGH']}</b>", num),
+            Paragraph(f"<b>{totals['MEDIUM']}</b>", num),
+            Paragraph(f"<b>{totals['LOW']}</b>", num),
+            Paragraph(f"<b>{totals['INFO']}</b>", num),
+            Paragraph(f"<b>{sum(totals.values())}</b>", num),
         ])
 
+        # Los anchos suman exactamente el ancho útil (6,5"). Antes lo excedían y
+        # reportlab compensaba estrujando las columnas numéricas: de ahí los
+        # encabezados partidos ("Med / ia", "Tota / l"). Ahora cada columna se
+        # dimensiona por su contenido real medido: "OWASP Dependency-Check" son
+        # 95,9 pt y "Ejecutada · con hallazgos" 85,5 pt, y ambos caben en un
+        # renglón. Las seis columnas de conteo van centradas y con relleno
+        # lateral mínimo.
         table = Table(
             rows,
-            colWidths=[1.25 * inch, 1.5 * inch, 1.55 * inch, 0.4 * inch, 0.4 * inch,
-                       0.45 * inch, 0.4 * inch, 0.4 * inch, 0.45 * inch],
+            colWidths=[1.48 * inch, 1.26 * inch, 1.36 * inch, 0.40 * inch,
+                       0.40 * inch, 0.40 * inch, 0.40 * inch, 0.40 * inch,
+                       0.40 * inch],
             repeatRows=1,
         )
-        table.setStyle(self._table_style(body_font_size=7.5))
+        style = self._table_style(body_font_size=7.5)
+        style.add("LEFTPADDING", (0, 0), (2, -1), 4)
+        style.add("RIGHTPADDING", (0, 0), (2, -1), 4)
+        style.add("LEFTPADDING", (3, 0), (-1, -1), 2)
+        style.add("RIGHTPADDING", (3, 0), (-1, -1), 2)
+        style.add("ALIGN", (3, 0), (-1, -1), "CENTER")
+        table.setStyle(style)
+        el.append(Spacer(1, SPACE_BEFORE_TABLE))
         el.append(table)
+        el.append(Spacer(1, SPACE_AFTER_TABLE))
         return el
 
     def findings_table_section(self):
@@ -171,7 +192,9 @@ class GeneralReport(SMReportBase):
         el.append(Paragraph(
             f"Se listan la totalidad de los <b>{total}</b> hallazgos detectados, "
             f"agrupados por herramienta de origen y ordenados por severidad "
-            f"descendente dentro de cada grupo. El contenido se presenta completo.",
+            f"descendente dentro de cada grupo. Los campos que superan los "
+            f"{DETAIL_MAX_CHARS} caracteres se muestran recortados y terminan en "
+            f"«{ELLIPSIS}».",
             self.styles["SMBody"],
         ))
 
@@ -200,14 +223,15 @@ class GeneralReport(SMReportBase):
                     self.cell(finding.get("description", "")),
                 ]
 
+            el.append(Spacer(1, SPACE_BEFORE_TABLE))
             el.append(self.build_findings_table(
                 ordered,
                 ["Sev.", "Identificador", "Ubicación", "Descripción"],
-                [0.75 * inch, 1.5 * inch, 1.85 * inch, 2.4 * inch],
+                [0.92 * inch, 1.45 * inch, 1.78 * inch, 2.35 * inch],
                 _row,
                 font_size=7.5,
             ))
-            el.append(Spacer(1, 0.12 * inch))
+            el.append(Spacer(1, SPACE_AFTER_TABLE))
 
         return el
 
@@ -262,7 +286,7 @@ class GeneralReport(SMReportBase):
 
         table = Table(
             rows,
-            colWidths=[0.6 * inch, 1.15 * inch, 0.85 * inch, 1.5 * inch, 2.4 * inch],
+            colWidths=[0.55 * inch, 1.20 * inch, 0.85 * inch, 1.55 * inch, 2.35 * inch],
             repeatRows=1,
         )
         style = self._table_style()
@@ -273,7 +297,9 @@ class GeneralReport(SMReportBase):
             style.add("BACKGROUND", (1, row_idx), (1, row_idx), SEV_FILL[sev])
             row_idx += 1
         table.setStyle(style)
+        el.append(Spacer(1, SPACE_BEFORE_TABLE))
         el.append(table)
+        el.append(Spacer(1, SPACE_AFTER_TABLE))
 
         el.append(Paragraph(
             "<b>Recordatorio para el equipo de desarrollo:</b> el detalle técnico "
@@ -316,9 +342,14 @@ class GeneralReport(SMReportBase):
                 self.styles["SMBody"],
             ),
             Paragraph(
-                "<b>Exhaustividad.</b> Los reportes de este pipeline no aplican límites "
-                "de cantidad ni recortes de texto: se incluye la totalidad de los "
-                "hallazgos con la totalidad de los campos que expone cada motor.",
+                "<b>Exhaustividad.</b> Los reportes de este pipeline no aplican límite "
+                "de cantidad: se incluye la totalidad de los hallazgos con todos los "
+                f"campos que expone cada motor. El único recorte es de extensión — los "
+                f"valores que superan los {DETAIL_MAX_CHARS} caracteres se muestran "
+                f"terminados en «{ELLIPSIS}» y su etiqueta lo advierte con la palabra "
+                "«parcial» —, aplicado para que fragmentos de código o mensajes de "
+                "commit de varias páginas no desborden la tabla. El contenido íntegro "
+                "está en el JSON y el SARIF nativos que acompañan a esta entrega.",
                 self.styles["SMBody"],
             ),
             Paragraph(

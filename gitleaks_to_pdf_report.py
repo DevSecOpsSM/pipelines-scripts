@@ -53,7 +53,11 @@ class GitleaksReport(SMReportBase):
         "actual como los commits históricos del repositorio."
     )
 
-    SUMMARY_COL_RATIOS = (0.09, 0.20, 0.24, 0.17, 0.30)
+    # En Gitleaks todo hallazgo es CRÍTICA por definición institucional, así que
+    # la columna de severidad solo necesita el ancho de esa palabra: el resto se
+    # reparte entre ubicación, estado y descripción.
+    SUMMARY_COL_RATIOS = (0.10, 0.19, 0.25, 0.16, 0.30)
+    SEV_COL_RATIO = 0.10
 
     # Paridad con sec-secrets.yml de Actions: todo secreto confirmado es crítico,
     # esté en el árbol de trabajo o únicamente en el historial de commits.

@@ -51,7 +51,9 @@ class HadolintReport(SMReportBase):
         "HEALTHCHECK y errores en los comandos de shell embebidos."
     )
 
-    SUMMARY_COL_RATIOS = (0.10, 0.14, 0.28, 0.48)
+    # La columna de severidad se dimensiona para "INFORMATIVA" — la etiqueta más
+    # larga que produce este motor — en un solo renglón.
+    SUMMARY_COL_RATIOS = (0.14, 0.13, 0.27, 0.46)
 
     # Paridad con sec-containers.yml de GitHub Actions.
     SEVERITY_MAP = {"ERROR": "MEDIUM", "WARNING": "LOW",

@@ -50,7 +50,10 @@ class CheckovReport(SMReportBase):
         "Reporta tanto controles fallidos como aprobados."
     )
 
-    SUMMARY_COL_RATIOS = (0.09, 0.17, 0.26, 0.14, 0.34)
+    # La columna "Control" se dimensiona por el identificador más largo que
+    # emite Checkov: "CKV_DOCKER_10" mide 72,7 pt y sin ese ancho se partía en
+    # dos renglones.
+    SUMMARY_COL_RATIOS = (0.15, 0.20, 0.22, 0.13, 0.30)
 
     def load(self):
         data = self.read_json()

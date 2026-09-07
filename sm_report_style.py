@@ -19,13 +19,24 @@ Identidad visual (valores exactos del template corporativo):
     Marca de agua: escudo Simón centrado, opacidad baja, en todas las páginas
     Pie          : "Confidencial · Página X de Y"
 
-REGLA CRÍTICA DE ESTE MÓDULO — CERO TRUNCAMIENTO
-    Ninguna función de este archivo corta texto ni agrega puntos suspensivos.
-    Todo contenido largo se renderiza en `Paragraph`, que fluye y pagina solo.
-    Si algún generador necesita recortar, debe justificarlo explícitamente.
+REGLA DE EXTENSIÓN DE CAMPO — RECORTE A 300 CARACTERES
+    Todo valor de un hallazgo que supere DETAIL_MAX_CHARS se recorta y termina
+    en "...", y su etiqueta pasa a decir "parcial" (p. ej. "Fragmento de código"
+    → "Fragmento parcial de código"). Motivo: fragmentos de código, mensajes de
+    commit y flujos de ejecución de páginas enteras desbordaban la tabla y
+    rompían la lectura del documento. El contenido íntegro sigue disponible en
+    el JSON/SARIF nativo que el pipeline adjunta a la misma ejecución.
+
+    Consecuencia técnica útil: con el tope de 300 caracteres ninguna fila de
+    tabla puede crecer más que una página, que era el único caso capaz de
+    abortar la generación del PDF en reportlab.
 
 Codificación de documentos:
-    SM-CYBER-{REPO_NAME}-{TOOL}-{BUILD_NUMBER}
+    SM-CYBER-{SIGLAS_REPO}-{MOTOR}-{BUILD_NUMBER}
+
+    Las siglas se derivan de las mayúsculas del nombre del repositorio
+    (SimonMobility.Platform.Back.SimonPayment → SMPBSP), de modo que el código
+    quepa en el encabezado sin partirse.
 """
 
 import html
@@ -43,7 +54,8 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
-    KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
+    HRFlowable, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer,
+    Table, TableStyle,
 )
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -58,8 +70,11 @@ TEXT_DARK = colors.HexColor("#1F2A36")        # Title
 TEXT_GRAY = colors.HexColor("#666666")        # Subtitle
 BORDER_GRAY = colors.HexColor("#AEAAAA")
 TABLE_BORDER = colors.HexColor("#000000")     # w:sz=4 → 0.5 pt, color 000000
-ROW_ALT = colors.HexColor("#F7F7F7")
 WHITE = colors.white
+
+# En el template corporativo NINGUNA celda lleva relleno salvo dos excepciones:
+# la fila de encabezado (#1C1C1C) y las celdas que codifican un nivel de riesgo
+# (paleta SEV_FILL). No hay bandas alternas ni columnas de etiqueta grises.
 
 # ── Métricas exactas del template (Template SM Ciber.docx) ──────────────────
 # Extraídas del XML del documento, no estimadas a ojo.
@@ -97,6 +112,11 @@ FONT_SIZE_HEADER = 7.6      # texto del encabezado de página
 FONT_SIZE_SMALL = 8.5       # tablas densas de hallazgos
 TABLE_BORDER_WIDTH = 0.5    # w:sz=4 → 4/8 pt
 H1_BORDER_WIDTH = 1.0       # w:sz=8 → 8/8 pt
+
+# Aire alrededor de las tablas: en el template el cuerpo nunca queda pegado a la
+# retícula ni al título que sigue.
+SPACE_BEFORE_TABLE = 6
+SPACE_AFTER_TABLE = 10
 
 TEXT_BODY = colors.HexColor("#000000")    # cuerpo, títulos y celdas
 CAPTION_GRAY = colors.HexColor("#AEAAAA") # pies de tabla en itálica
@@ -232,47 +252,55 @@ def linkify(value) -> str:
     return _URL_RE.sub(_replace, text)
 
 
-# Umbral a partir del cual un valor deja de renderizarse dentro de una celda de
-# tabla y pasa a fluir como párrafos independientes.
+# Longitud máxima de cualquier valor impreso en una celda del reporte.
 #
-# Motivo técnico: reportlab NO sabe partir una fila de tabla entre páginas. Una
-# celda cuyo contenido supere el alto de página aborta la generación del PDF.
-# Los `Paragraph` sueltos, en cambio, se paginan solos sin límite. Por eso el
-# contenido extenso se saca de la tabla en lugar de recortarse: así se cumple la
-# regla de cero truncamiento sin romper el documento.
-LONG_TEXT_THRESHOLD = 700
+# Los motores devuelven campos de extensión ilimitada: Checkov adjunta el
+# Dockerfile completo como "fragmento de código", Gitleaks el mensaje íntegro
+# del commit y SonarQube el flujo de ejecución de una función entera. Impresos
+# tal cual desbordaban la tabla y volvían ilegible el documento.
+DETAIL_MAX_CHARS = 300
 
-# Tamaño de cada bloque al trocear texto muy extenso. El corte se hace SIEMPRE
-# en frontera de línea o de espacio: no parte palabras ni pierde caracteres.
-CHUNK_SIZE = 2500
+# Marca visible de recorte. Se escribe con tres puntos ASCII y no con el
+# carácter "…" para que se vea igual con Helvetica y con Helvetica Neue TTF.
+ELLIPSIS = "..."
 
 
-def split_long_text(value, chunk_size=CHUNK_SIZE):
+def clip_text(value, limit=DETAIL_MAX_CHARS):
     """
-    Trocea texto extenso en bloques renderizables SIN perder un solo carácter.
+    Recorta un valor a `limit` caracteres marcando el corte con "...".
 
-    Corta preferentemente en salto de línea y, en su defecto, en el último
-    espacio del bloque. La concatenación de los trozos devueltos reproduce el
-    texto original íntegro.
+    Devuelve (texto, fue_recortado) para que quien lo llame pueda además
+    renombrar la etiqueta del campo a su variante "parcial".
     """
-    text = str(value or "")
-    if len(text) <= chunk_size:
-        return [text] if text else []
+    text = str(value if value is not None else "")
+    if len(text) <= limit:
+        return text, False
+    return text[:limit].rstrip() + ELLIPSIS, True
 
-    chunks = []
-    remaining = text
-    while len(remaining) > chunk_size:
-        window = remaining[:chunk_size]
-        cut = window.rfind("\n")
-        if cut < chunk_size // 2:
-            cut = window.rfind(" ")
-        if cut < chunk_size // 2:
-            cut = chunk_size
-        chunks.append(remaining[:cut])
-        remaining = remaining[cut:].lstrip("\n")
-    if remaining:
-        chunks.append(remaining)
-    return chunks
+
+# Preposición sobre la que se inserta "parcial" dentro de una etiqueta.
+_PREP_RE = re.compile(r"\s+(?:de|del|en)\s+")
+
+
+def partial_label(label) -> str:
+    """
+    Variante "parcial" de la etiqueta de un campo recortado.
+
+        "Fragmento de código"  → "Fragmento parcial de código"
+        "Mensaje del commit"   → "Mensaje parcial del commit"
+        "Referencias"          → "Referencias parciales"
+        "Descripción"          → "Descripción parcial"
+    """
+    text = str(label or "").strip()
+    if not text:
+        return "Contenido parcial"
+
+    match = _PREP_RE.search(text)
+    if match:
+        return f"{text[:match.start()]} parcial{text[match.start():]}"
+
+    # Sin preposición: concuerda en número con la última palabra de la etiqueta.
+    return f"{text} parciales" if text.rstrip(")").endswith("s") else f"{text} parcial"
 
 
 # Raíces donde el Jenkinsfile deja el código dentro de cada contenedor. Los
@@ -357,18 +385,64 @@ def fecha_larga(dt) -> str:
             f"{dt.strftime('%H:%M')}")
 
 
+def mes_anio(dt) -> str:
+    """"Septiembre de 2026" — línea de fecha de la portada del template."""
+    mes = MESES_ES[dt.month - 1]
+    return f"{mes.capitalize()} de {dt.year}"
+
+
+def abbreviate_repo(repo_name: str) -> str:
+    """
+    Reduce el nombre del repositorio a las siglas que van en el código del
+    documento, tomando las MAYÚSCULAS que el propio nombre ya trae.
+
+        SimonMobility.Platform.Back.SimonPayment → SMPBSP
+        BI.DataEngineering-RefactorBulk          → BIDERB
+        AppCorto                                 → AC
+
+    Reglas por palabra (separadores: punto, guion, guion bajo, espacio, barra):
+      · CamelCase              → una letra por cada mayúscula (DataEngineering → DE)
+      · palabra ya en mayúsculas → se conserva hasta 4 letras (BI → BI)
+      · palabra en minúsculas  → su inicial (payment → P)
+
+    Un nombre íntegramente en minúsculas y de una sola palabra no tiene siglas
+    posibles: en ese caso se usan sus primeras cuatro letras.
+    """
+    raw = str(repo_name or "").strip()
+    if not raw:
+        return "REPO"
+
+    palabras = [w for w in re.split(r"[^0-9A-Za-z]+", raw) if w]
+    siglas = ""
+    for palabra in palabras:
+        mayusculas = "".join(ch for ch in palabra if ch.isupper())
+        if palabra.isupper():
+            siglas += palabra[:4]
+        elif mayusculas:
+            siglas += mayusculas
+        else:
+            siglas += palabra[0].upper()
+
+    if len(siglas) < 2:
+        siglas = re.sub(r"[^0-9A-Za-z]", "", raw)[:4].upper()
+
+    return (siglas[:12] or "REPO").upper()
+
+
 def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
     """
-    Construye el código institucional del documento.
+    Construye el código institucional del documento, siempre en mayúsculas.
 
-        SM-CYBER-{REPO_NAME}-{TOOL}-{BUILD_NUMBER}
+        SM-CYBER-{SIGLAS_REPO}-{MOTOR}-{BUILD_NUMBER}
 
-    El nombre del repositorio va DENTRO del código: eso garantiza unicidad
-    entre tareas de Jenkins distintas aunque ambas vayan por su build #1.
+    Las siglas del repositorio van DENTRO del código: eso garantiza unicidad
+    entre tareas de Jenkins distintas aunque ambas vayan por su build #1, y a la
+    vez mantiene el código corto para que quepa en una línea del encabezado.
+    El nombre completo del repositorio queda registrado en la tabla de
+    identificación del análisis, de modo que la correspondencia es trazable.
     """
-    repo = (repo_name or "UNKNOWN").strip()
-    build = str(build_number or "0").strip()
-    return f"SM-CYBER-{repo}-{tool.upper()}-{build}"
+    build = re.sub(r"\s+", "", str(build_number or "0"))
+    return f"SM-CYBER-{abbreviate_repo(repo_name)}-{str(tool).upper()}-{build}".upper()
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -444,7 +518,13 @@ class SMReportBase:
     SEVERITY_MAP = {}
 
     # Anchos relativos de la tabla resumen de hallazgos (deben sumar 1.0)
-    SUMMARY_COL_RATIOS = (0.10, 0.24, 0.30, 0.36)
+    SUMMARY_COL_RATIOS = (0.15, 0.21, 0.28, 0.36)
+
+    # Ancho mínimo de la primera columna (severidad) como fracción del ancho
+    # útil. 0.15 × 6,5" = 0,975" = 70,2 pt; descontado el relleno lateral quedan
+    # 64,2 pt, frente a los 60,0 pt que mide "SIN CLASIFICAR", la etiqueta más
+    # larga de la escala. Ninguna severidad parte de renglón.
+    SEV_COL_RATIO = 0.15
 
     def __init__(self, json_path, pdf_path, repo_name="", branch_name="",
                  build_number="0", commit_sha="", repo_url="",
@@ -491,23 +571,32 @@ class SMReportBase:
             leading=FONT_SIZE_SUBTITLE * 1.3, textColor=TEXT_BODY,
             alignment=TA_CENTER, spaceAfter=10,
         ))
+        # "Área de Ciberseguridad" — 10 pt bold, interlineado 1,6 (line 480 tw).
         add(ParagraphStyle(
             name="SMCoverMeta", fontName=FONT_BOLD, fontSize=FONT_SIZE_COVER_META,
-            leading=FONT_SIZE_COVER_META * 1.4, textColor=TEXT_BODY,
-            alignment=TA_CENTER, spaceAfter=22,
+            leading=FONT_SIZE_COVER_META * 1.6, textColor=TEXT_BODY,
+            alignment=TA_CENTER, spaceAfter=4,
+        ))
+        # Resto de metadatos de portada — 10 pt regular, interlineado 1,5.
+        add(ParagraphStyle(
+            name="SMCoverInfo", fontName=FONT_REGULAR, fontSize=FONT_SIZE_COVER_META,
+            leading=FONT_SIZE_COVER_META * 1.5, textColor=TEXT_BODY,
+            alignment=TA_CENTER, spaceAfter=4,
         ))
         # Heading 1: recuadro completo turquesa #3ECAB6 a 1 pt.
+        # El espacio anterior es amplio a propósito: en el template el cuerpo
+        # nunca queda pegado al recuadro del título que le sigue.
         add(ParagraphStyle(
             name="SMH1", fontName=FONT_BOLD, fontSize=FONT_SIZE_H1,
             leading=FONT_SIZE_H1 * 1.3, textColor=TEXT_BODY,
-            spaceBefore=6, spaceAfter=11,
+            spaceBefore=20, spaceAfter=13,
             borderColor=TURQUOISE_BORDER, borderWidth=H1_BORDER_WIDTH,
             borderPadding=7, borderRadius=2,
         ))
         add(ParagraphStyle(
             name="SMH2", fontName=FONT_BOLD, fontSize=FONT_SIZE_H2,
             leading=FONT_SIZE_H2 * 1.35, textColor=TURQUOISE,
-            spaceBefore=12, spaceAfter=6,
+            spaceBefore=16, spaceAfter=7,
         ))
         # En el PDF del template el Heading 3 SÍ va en negrita, aunque el XML
         # del estilo diga lo contrario. Manda lo impreso.
@@ -541,6 +630,28 @@ class SMReportBase:
         add(ParagraphStyle(
             name="SMCellDense", fontName=FONT_REGULAR, fontSize=FONT_SIZE_SMALL,
             leading=FONT_SIZE_SMALL * 1.25, textColor=TEXT_BODY,
+            alignment=TA_LEFT,
+        ))
+        # Cuerpo mínimo, para la única tabla de nueve columnas del pipeline
+        # (cobertura por herramienta en el reporte consolidado).
+        add(ParagraphStyle(
+            name="SMCellMicro", fontName=FONT_REGULAR, fontSize=FONT_SIZE_HEADER,
+            leading=FONT_SIZE_HEADER * 1.3, textColor=TEXT_BODY,
+            alignment=TA_LEFT,
+        ))
+        # Variante centrada: en el template las columnas numéricas van centradas.
+        # Debe ser un estilo propio porque el ALIGN de TableStyle no afecta al
+        # contenido de un Paragraph, solo al de una cadena suelta.
+        add(ParagraphStyle(
+            name="SMCellMicroNum", parent=self.styles["SMCellMicro"],
+            alignment=TA_CENTER,
+        ))
+        # Etiqueta de severidad dentro de una tabla densa. Va un punto más
+        # pequeña y con interlineado justo para que "INFORMATIVA" o "SIN
+        # CLASIFICAR" quepan en un solo renglón de la columna de severidad.
+        add(ParagraphStyle(
+            name="SMCellSev", fontName=FONT_BOLD, fontSize=FONT_SIZE_SMALL - 1.0,
+            leading=(FONT_SIZE_SMALL - 1.0) * 1.2, textColor=TEXT_BODY,
             alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
@@ -589,6 +700,16 @@ class SMReportBase:
         right = width - PAGE_MARGIN_RIGHT
         header_top = height - HEADER_DIST
 
+        # El pie se pinta en la segunda pasada de NumberedCanvas, cuando ya se
+        # conoce el total de páginas. Aquí solo se registra quién lo hará.
+        canvas._sm_footer_painter = self._draw_footer
+
+        # En el template el encabezado (logo, identificación y regla) empieza en
+        # la página 2: la portada lleva únicamente la marca de agua.
+        if getattr(doc, "page", 1) == 1:
+            canvas.restoreState()
+            return
+
         # ── Logo de encabezado ──────────────────────────────────────────────
         if os.path.exists(self.logo_path):
             try:
@@ -602,31 +723,24 @@ class SMReportBase:
                 pass
 
         # ── Identificación del documento (alineada a la derecha) ────────────
-        # El template usa una sola línea; aquí se emplean dos porque el código
-        # institucional del documento debe figurar en todas las páginas.
+        # Dos líneas breves: repositorio/fecha y código del documento. No se
+        # repite aquí el nombre del motor — el código ya lo lleva — ni la
+        # clasificación, que va en el pie de todas las páginas.
         canvas.setFont(FONT_REGULAR, FONT_SIZE_HEADER)
         canvas.setFillColor(TEXT_BODY)
         line_h = FONT_SIZE_HEADER * 1.3
         canvas.drawRightString(
             right, header_top - line_h,
-            f"{self.TOOL_NAME} · {self.repo_name} · Ciberseguridad · "
+            f"{self.repo_name} · Ciberseguridad · "
             f"{self.scan_date.strftime('%d/%m/%Y')}",
         )
-        canvas.drawRightString(
-            right, header_top - line_h * 2,
-            f"{self.doc_code} · Clasificación: Confidencial",
-        )
+        canvas.drawRightString(right, header_top - line_h * 2, self.doc_code)
 
         # ── Regla divisoria del encabezado ──────────────────────────────────
         rule_y = header_top - line_h * 2 - 7
         canvas.setStrokeColor(TURQUOISE)
         canvas.setLineWidth(1.25)
         canvas.line(left, rule_y, right, rule_y)
-
-        # ── Pie ─────────────────────────────────────────────────────────────
-        # Se pinta en la segunda pasada de NumberedCanvas, cuando ya se conoce
-        # el total de páginas. Aquí solo se registra la función que lo hará.
-        canvas._sm_footer_painter = self._draw_footer
 
         canvas.restoreState()
 
@@ -644,6 +758,12 @@ class SMReportBase:
     # ── Bloques reutilizables ──────────────────────────────────────────────
 
     def _table_style(self, header_rows=1, body_font_size=8):
+        """
+        Retícula del template: bordes negros de 0,5 pt, encabezado #1C1C1C con
+        texto blanco y CUERPO TRANSPARENTE. Ninguna banda alterna: en el
+        template la única celda con relleno, además del encabezado, es la que
+        codifica un nivel de riesgo.
+        """
         return TableStyle([
             ("BACKGROUND", (0, 0), (-1, header_rows - 1), BLACK_HEADER),
             ("TEXTCOLOR", (0, 0), (-1, header_rows - 1), WHITE),
@@ -652,7 +772,6 @@ class SMReportBase:
             ("FONTNAME", (0, header_rows), (-1, -1), FONT_REGULAR),
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
-            ("ROWBACKGROUNDS", (0, header_rows), (-1, -1), [WHITE, ROW_ALT]),
             ("TOPPADDING", (0, 0), (-1, -1), 5),
             ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
             ("LEFTPADDING", (0, 0), (-1, -1), 6),
@@ -667,19 +786,25 @@ class SMReportBase:
                                    leading=FONT_SIZE_SMALL * 1.25)
         return [Paragraph(f"<b>{esc(l)}</b>", style) for l in labels]
 
-    def cell(self, value, mono=False, dense=False):
-        """Celda de tabla con texto COMPLETO — se envuelve, nunca se corta."""
+    def cell(self, value, mono=False, dense=False, micro=False):
+        """
+        Celda de tabla. El texto se envuelve y, si supera DETAIL_MAX_CHARS, se
+        recorta terminando en "..." (regla de extensión de campo del módulo).
+        """
         if mono:
             style = self.styles["SMMono"]
+        elif micro:
+            style = self.styles["SMCellMicro"]
         elif dense:
             style = self.styles["SMCellDense"]
         else:
             style = self.styles["SMCell"]
-        return Paragraph(linkify(value), style)
+        texto, _ = clip_text(value)
+        return Paragraph(linkify(texto), style)
 
     def sev_cell(self, severity, dense=False):
         sev = self.sev(severity)
-        style = self.styles["SMCellDense" if dense else "SMCell"]
+        style = self.styles["SMCellSev" if dense else "SMCell"]
         return Paragraph(
             f'<b><font color="#{SEV_TEXT[sev].hexval()[2:]}">{SEV_LABEL_ES[sev]}</font></b>',
             style,
@@ -692,30 +817,47 @@ class SMReportBase:
     # ── Portada y metadatos ────────────────────────────────────────────────
 
     def cover(self):
-        el = [Spacer(1, 1.0 * inch)]
-        el.append(Paragraph("REPORTE DE ANÁLISIS DE SEGURIDAD", self.styles["SMCover"]))
-        el.append(Paragraph(
-            f"{esc(self.TOOL_NAME)} · {esc(self.TOOL_CATEGORY)}",
-            self.styles["SMCoverSub"],
-        ))
-        el.append(Paragraph("Área de Ciberseguridad", self.styles["SMCoverMeta"]))
-        el.append(Spacer(1, 0.25 * inch))
+        """
+        Portada exclusiva, con la misma composición del template corporativo:
+        dos líneas de texto, regla turquesa y tres líneas de metadatos. La tabla
+        de identificación y el índice pasan a la hoja siguiente.
+        """
+        el = [
+            Spacer(1, 2.1 * inch),
+            Paragraph("REPORTE DE ANÁLISIS DE SEGURIDAD", self.styles["SMCover"]),
+            Paragraph(esc(self.cover_subtitle()), self.styles["SMCoverSub"]),
+            Spacer(1, 0.10 * inch),
+            HRFlowable(width=HEADER_RULE_W, thickness=1.0, color=TURQUOISE_BORDER,
+                       hAlign="CENTER", spaceBefore=0, spaceAfter=0),
+            Spacer(1, 0.34 * inch),
+            Paragraph(
+                f"{esc(self.repo_name)} &nbsp;·&nbsp; rama {esc(self.branch_name)}",
+                self.styles["SMCoverInfo"],
+            ),
+            Paragraph("Área de Ciberseguridad", self.styles["SMCoverMeta"]),
+            Paragraph(esc(mes_anio(self.scan_date)), self.styles["SMCoverInfo"]),
+            PageBreak(),
+        ]
+
+        # Hoja 2: identificación del análisis e índice.
         el.append(self.metadata_table())
         el.append(self.caption(
             f"Tabla 1 — Identificación del análisis · {self.doc_code}"
         ))
-        el.append(Spacer(1, 0.3 * inch))
+        el.append(Spacer(1, 0.30 * inch))
         el.append(self.toc())
         el.append(PageBreak())
         return el
 
+    def cover_subtitle(self):
+        """Segunda línea de la portada. El consolidado la sobrescribe."""
+        return f"{self.TOOL_NAME} · {self.TOOL_CATEGORY}"
+
     def metadata_table(self):
-        commit_display = self.commit_sha if self.commit_sha else "No informado"
         rows = [
             self._head_cells(["Campo", "Detalle"]),
             [self.cell("Aplicación / Repositorio"), self.cell(self.repo_name)],
             [self.cell("Rama analizada"), self.cell(self.branch_name)],
-            [self.cell("Commit analizado"), self.cell(commit_display, mono=True)],
             [self.cell("URL del repositorio"), self.cell(self.repo_url or "No informada")],
             [self.cell("Herramienta"), self.cell(f"{self.TOOL_NAME} — {self.TOOL_CATEGORY}")],
             [self.cell("Fecha de escaneo"), self.cell(fecha_larga(self.scan_date))],
@@ -727,15 +869,18 @@ class SMReportBase:
         t.setStyle(self._table_style())
         return t
 
-    def toc(self):
-        el = [Paragraph("Contenido", self.styles["SMH1"])]
-        for line in [
-            "1. Resumen ejecutivo",
+    def toc_entries(self):
+        return [
+            "1. Resumen",
             "2. Distribución por severidad y criticidad",
             "3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
             f"4. Hallazgos consolidados ({self.TOOL_NAME})",
             "5. Detalle completo de hallazgos",
-        ]:
+        ]
+
+    def toc(self):
+        el = [Paragraph("Contenido", self.styles["SMH1"])]
+        for line in self.toc_entries():
             el.append(Paragraph(esc(line), self.styles["SMToc"]))
         return KeepTogether(el)
 
@@ -765,7 +910,7 @@ class SMReportBase:
         return bool(reasons), reasons
 
     def executive_summary(self, extra_paragraphs=None):
-        el = [Paragraph("1. Resumen ejecutivo", self.styles["SMH1"])]
+        el = [Paragraph("1. Resumen", self.styles["SMH1"])]
         counts = self.severity_counts()
         total = len(self.findings)
         blocked, reasons = self.is_blocked()
@@ -855,9 +1000,8 @@ class SMReportBase:
         style = self._table_style()
         for idx, sev in enumerate(SEV_ORDER, start=1):
             style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
-        style.add("BACKGROUND", (0, len(SEV_ORDER) + 1), (-1, len(SEV_ORDER) + 1),
-                  colors.HexColor("#EDEDED"))
         t.setStyle(style)
+        el.append(Spacer(1, SPACE_BEFORE_TABLE))
         el.append(t)
         el.append(self.caption(
             "Tabla 2 — Distribución de hallazgos por severidad y rango CVSSv3"
@@ -872,7 +1016,9 @@ class SMReportBase:
                 rows.append([self.cell(key), self.cell(value)])
             t = Table(rows, colWidths=[4.8 * inch, 1.7 * inch], repeatRows=1)
             t.setStyle(self._table_style())
+            el.append(Spacer(1, SPACE_BEFORE_TABLE))
             el.append(t)
+            el.append(Spacer(1, SPACE_AFTER_TABLE))
 
         return el
 
@@ -891,7 +1037,7 @@ class SMReportBase:
         ]
         counts = self.severity_counts()
         rows = [self._head_cells(
-            ["Severidad", "Rango CVSSv3", "Umbral de bloqueo", "SLA de remediación",
+            ["Severidad", "Rango CVSSv3", "Umbral", "SLA de remediación",
              "Detectadas", "Estado"]
         )]
         for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
@@ -910,13 +1056,21 @@ class SMReportBase:
                     self.styles["SMCell"],
                 ),
             ])
-        t = Table(rows, colWidths=[1.0 * inch, 0.95 * inch, 0.95 * inch, 1.5 * inch,
-                                   0.8 * inch, 1.3 * inch], repeatRows=1)
+        # Anchos medidos con las métricas reales de la tipografía, no a ojo:
+        # "INFORMATIVA" son 66,0 pt a 9,5 pt en negrita y el encabezado
+        # "Detectadas" 50,7 pt. Con 12 pt de relleno lateral, ninguna columna
+        # baja de lo que necesita su contenido más largo, así que no hay
+        # etiquetas partidas en dos renglones.
+        t = Table(rows, colWidths=[1.10 * inch, 1.15 * inch, 0.65 * inch,
+                                   1.70 * inch, 0.90 * inch, 1.00 * inch],
+                  repeatRows=1)
         style = self._table_style()
         for idx, sev in enumerate(["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], start=1):
             style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
         t.setStyle(style)
+        el.append(Spacer(1, SPACE_BEFORE_TABLE))
         el.append(t)
+        el.append(Spacer(1, SPACE_AFTER_TABLE))
         return el
 
     # ── Hallazgos ──────────────────────────────────────────────────────────
@@ -949,63 +1103,75 @@ class SMReportBase:
         el.append(Paragraph(
             f"Se listan la totalidad de los <b>{len(self.findings)}</b> hallazgos "
             f"reportados por {esc(self.TOOL_NAME)}, ordenados por severidad "
-            f"descendente. El contenido se presenta completo, sin recortes.",
+            f"descendente. Los campos que superan los {DETAIL_MAX_CHARS} caracteres "
+            f"se muestran recortados y terminan en «{ELLIPSIS}».",
             self.styles["SMBody"],
         ))
 
-        usable = 6.5 * inch
-        widths = [usable * r for r in self.SUMMARY_COL_RATIOS]
+        el.append(Spacer(1, SPACE_BEFORE_TABLE))
         el.append(self.build_findings_table(
-            self._sorted_findings(), self.findings_columns(), widths, self.finding_row,
+            self._sorted_findings(), self.findings_columns(),
+            self.summary_widths(), self.finding_row,
         ))
         return el
+
+    def summary_widths(self, usable=6.5 * inch):
+        """
+        Convierte SUMMARY_COL_RATIOS en anchos absolutos, garantizando que la
+        columna de severidad nunca baje de SEV_COL_RATIO. Con menos ancho que
+        ese, etiquetas como "INFORMATIVA" o "SIN CLASIFICAR" se parten en dos
+        renglones y desalinean visualmente toda la tabla.
+        """
+        ratios = list(self.SUMMARY_COL_RATIOS)
+        if len(ratios) >= 2 and ratios[0] < self.SEV_COL_RATIO:
+            resto = sum(ratios[1:])
+            factor = (1.0 - self.SEV_COL_RATIO) / resto if resto else 1.0
+            ratios = [self.SEV_COL_RATIO] + [r * factor for r in ratios[1:]]
+        return [usable * r for r in ratios]
+
+    def _densify(self, cell_value, sev_column=False):
+        """
+        Reconstruye una celda con el cuerpo reducido de las tablas de hallazgos.
+
+        Se hace en un único punto — y no en el `finding_row` de cada motor —
+        para que las nueve tablas de hallazgos del pipeline compartan tamaño de
+        letra. La columna de severidad usa además un cuerpo un punto menor, que
+        es lo que permite que "INFORMATIVA" o "SIN CLASIFICAR" quepan en un
+        renglón sin robarle ancho a la descripción.
+        """
+        if not isinstance(cell_value, Paragraph):
+            return cell_value
+        origen = getattr(cell_value, "text", "")
+        actual = getattr(cell_value.style, "name", "")
+        if actual == "SMMono":
+            return cell_value
+        destino = self.styles["SMCellSev" if sev_column else "SMCellDense"]
+        return Paragraph(origen, destino)
 
     def build_findings_table(self, findings, columns, widths, row_builder,
                              font_size=8):
         """
-        Construye una tabla de hallazgos que reparte el contenido extenso en
-        filas de continuación en lugar de recortarlo.
+        Tabla resumen de hallazgos: una fila por hallazgo, sin excepciones.
 
-        reportlab no puede partir una fila entre páginas: una celda más alta que
-        la página aborta el PDF. Este método detecta esos casos y distribuye el
-        texto en filas sucesivas, conservando el contenido completo.
+        El recorte a DETAIL_MAX_CHARS que aplica `cell()` acota la altura de
+        cualquier fila, de modo que ya no puede darse el caso que reportlab no
+        sabe manejar — una fila más alta que la página, que aborta el PDF — ni
+        hacen falta filas de continuación.
         """
         rows = [self._head_cells(columns, dense=True)]
         row_severities = []
 
         for finding in findings:
-            sev = self.sev(finding.get("severity"))
-            base_row = row_builder(finding)
-            limit = LONG_TEXT_THRESHOLD * 2
-
-            overflow = {}
-            first_row = []
-            for col, cell_value in enumerate(base_row):
-                raw = getattr(cell_value, "text", "") or ""
-                if len(raw) > limit:
-                    chunks = split_long_text(raw, limit)
-                    first_row.append(self.cell(chunks[0], dense=True))
-                    if len(chunks) > 1:
-                        overflow[col] = chunks[1:]
-                else:
-                    first_row.append(cell_value)
-
-            rows.append(first_row)
-            row_severities.append(sev)
-
-            for extra_index in range(max((len(v) for v in overflow.values()), default=0)):
-                cont = []
-                for col in range(len(base_row)):
-                    chunks = overflow.get(col, [])
-                    cont.append(
-                        self.cell(chunks[extra_index], dense=True)
-                        if extra_index < len(chunks) else self.cell("", dense=True)
-                    )
-                rows.append(cont)
-                row_severities.append(sev)
+            rows.append([self._densify(c, sev_column=(i == 0))
+                         for i, c in enumerate(row_builder(finding))])
+            row_severities.append(self.sev(finding.get("severity")))
 
         table = Table(rows, colWidths=widths, repeatRows=1)
         style = self._table_style(body_font_size=font_size)
+        # La columna de severidad va con relleno lateral mínimo: cada punto que
+        # se le quita al margen es un punto que gana la etiqueta para no partirse.
+        style.add("LEFTPADDING", (0, 0), (0, -1), 3)
+        style.add("RIGHTPADDING", (0, 0), (0, -1), 3)
         for idx, sev in enumerate(row_severities, start=1):
             style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
         table.setStyle(style)
@@ -1059,9 +1225,14 @@ class SMReportBase:
             return el
 
         el.append(Paragraph(
-            "Cada hallazgo se presenta con la totalidad de los campos que expone la "
-            "herramienta: archivo, línea, categoría, descripción íntegra, referencias "
-            "y — cuando la herramienta lo provee — autor y commit de origen.",
+            "Cada hallazgo se presenta con todos los campos que expone la herramienta: "
+            "archivo, línea, categoría, descripción, referencias y — cuando la "
+            "herramienta lo provee — autor y commit de origen. Los campos que superan "
+            f"los {DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
+            f"commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
+            f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}». El "
+            "contenido íntegro está en el JSON y el SARIF nativos de esta misma "
+            "ejecución.",
             self.styles["SMBody"],
         ))
 
@@ -1069,9 +1240,11 @@ class SMReportBase:
             sev = self.sev(finding.get("severity"))
             title = finding.get("rule") or finding.get("title") or "Hallazgo"
 
+            # Cabecera del hallazgo: sin relleno salvo la casilla de severidad,
+            # que es la única celda con color permitida por el template.
             header = Table(
                 [[Paragraph(
-                    f'<b>{idx}. {esc(title)}</b>', self.styles["SMCell"],
+                    f'<b>{idx}. {esc(clip_text(title)[0])}</b>', self.styles["SMCell"],
                 ),
                   Paragraph(
                       f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"],
@@ -1079,7 +1252,6 @@ class SMReportBase:
                 colWidths=[5.3 * inch, 1.2 * inch],
             )
             header.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#EDEDED")),
                 ("BACKGROUND", (1, 0), (1, 0), SEV_FILL[sev]),
                 ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1092,43 +1264,33 @@ class SMReportBase:
             el.append(Spacer(1, 0.16 * inch))
             el.append(header)
 
-            # Los campos cortos se agrupan en tabla; los extensos se emiten como
-            # párrafos sueltos para que puedan paginar (ver LONG_TEXT_THRESHOLD).
-            pending_rows = []
-
-            def _flush():
-                if not pending_rows:
-                    return
-                detail = Table(list(pending_rows), colWidths=[1.5 * inch, 5.0 * inch])
-                detail.setStyle(TableStyle([
-                    ("FONTSIZE", (0, 0), (-1, -1), 8),
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
-                    ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F2F2F2")),
-                    ("TOPPADDING", (0, 0), (-1, -1), 4),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-                ]))
-                el.append(detail)
-                pending_rows.clear()
-
+            # Todos los campos caben ya en la tabla: el recorte a
+            # DETAIL_MAX_CHARS acota su altura, así que ninguno se sale de la
+            # retícula para continuar como párrafo suelto.
+            rows = []
             for label, value, mono in self.finding_detail_blocks(finding):
-                text = str(value or "")
-                if len(text) <= LONG_TEXT_THRESHOLD:
-                    pending_rows.append([
-                        Paragraph(f"<b>{esc(label)}</b>", self.styles["SMCell"]),
-                        self.cell(value, mono=mono),
-                    ])
-                    continue
+                texto, recortado = clip_text(value)
+                etiqueta = partial_label(label) if recortado else label
+                rows.append([
+                    Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCell"]),
+                    Paragraph(linkify(texto),
+                              self.styles["SMMono" if mono else "SMCell"]),
+                ])
 
-                _flush()
-                el.append(Paragraph(f"<b>{esc(label)}</b>", self.styles["SMH3"]))
-                style = self.styles["SMMono"] if mono else self.styles["SMCell"]
-                for chunk in split_long_text(text):
-                    el.append(Paragraph(linkify(chunk), style))
+            if not rows:
+                continue
 
-            _flush()
+            detail = Table(rows, colWidths=[1.5 * inch, 5.0 * inch])
+            detail.setStyle(TableStyle([
+                ("FONTSIZE", (0, 0), (-1, -1), 8),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]))
+            el.append(detail)
 
         return el
 
