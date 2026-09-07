@@ -19,6 +19,7 @@ que un artefacto descomprimido nunca se confunde con el de otra corrida:
         {REPO}_Semgrep_{CODE}/           ...{json,sarif}
         {REPO}_SonarQube_{CODE}/         ...json
         {REPO}_Reports_{CODE}/           los ocho PDF
+                                         {REPO}_Specific_Details_{CODE}.html
 
 Uso:
     python3 batch_generate_reports.py
@@ -42,7 +43,8 @@ from kics_to_pdf_report import KICSReport
 from owasp_to_pdf_report import OWASPReport
 from semgrep_to_pdf_report import SemgrepReport
 from sm_findings_loader import json_path_for
-from sm_report_style import build_run_code
+from sm_report_style import build_run_code, details_html_filename
+from specific_details_html import DetailsHtml
 from sonarqube_to_pdf_report import SonarQubeReport
 from trivy_to_pdf_report import TrivyReport
 
@@ -129,6 +131,25 @@ def main():
             print(f"  [ERROR]    {cls.TOOL_NAME:<26} {exc}")
             traceback.print_exc()
             failed += 1
+
+    # ── HTML de detalle completo ───────────────────────────────────────────
+    # Va en la misma carpeta que los PDF y es el destino de todos sus enlaces
+    # "Ver más". Se genera al final, cuando los ocho JSON ya se leyeron.
+    print()
+    print("  Generando HTML de detalle completo...")
+    html_path = os.path.join(pdf_dir, details_html_filename(repo, args.build))
+    try:
+        DetailsHtml(
+            base, html_path, repo,
+            branch_name=args.branch, build_number=args.build,
+            commit_sha=args.commit, repo_url=args.repo_url,
+            workdir=args.workdir or os.getcwd(),
+        ).build()
+        generated += 1
+    except Exception as exc:
+        print(f"  [ERROR]    {'Detalle HTML':<26} {exc}")
+        traceback.print_exc()
+        failed += 1
 
     print()
     print(LINE)

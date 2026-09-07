@@ -43,6 +43,7 @@ import html
 import os
 import re
 from datetime import datetime
+from urllib.parse import quote
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
@@ -54,7 +55,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
-    HRFlowable, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer,
+    CondPageBreak, HRFlowable, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer,
     Table, TableStyle,
 )
 
@@ -120,6 +121,17 @@ H1_BORDER_WIDTH = 1.0       # w:sz=8 → 8/8 pt
 # retícula ni al título que sigue.
 SPACE_BEFORE_TABLE = 6
 SPACE_AFTER_TABLE = 10
+
+# Espacio mínimo que debe quedar en la página para empezar allí una sección.
+# Se usa con CondPageBreak en lugar de un PageBreak duro: el salto forzado
+# dejaba hojas casi vacías cuando la sección anterior cerraba con una tabla
+# corta, y ese hueco era más feo que el corte.
+SECTION_MIN_SPACE = 170
+
+# Sitio mínimo para arrancar un título de tabla: el encabezado más unas pocas
+# filas. Por debajo de eso se salta de página, de modo que ningún título se
+# queda solo al pie sin nada debajo.
+TABLE_MIN_SPACE = 95
 
 TEXT_BODY = colors.HexColor("#000000")    # cuerpo, títulos y celdas
 CAPTION_GRAY = colors.HexColor("#AEAAAA") # pies de tabla en itálica
@@ -446,6 +458,24 @@ def build_run_code(repo_name: str, build_number: str) -> str:
     return f"CYBER-{abbreviate_repo(repo_name)}-{build}".upper()
 
 
+def details_html_filename(repo_name: str, build_number: str) -> str:
+    """Nombre del HTML de detalle completo, hermano de los PDF."""
+    return (f"{repo_name}_Specific_Details_"
+            f"{build_run_code(repo_name, build_number)}.html")
+
+
+def finding_anchor(tool_key: str, index: int) -> str:
+    """
+    Ancla de un hallazgo dentro del HTML de detalle.
+
+    El índice es la posición del hallazgo en el orden por severidad de su
+    herramienta — el mismo que numera la sección 5 del PDF. Ambos lados lo
+    derivan de `_sorted_findings()`, así que el enlace del PDF y la sección del
+    HTML no pueden desalinearse.
+    """
+    return f"{str(tool_key).upper()}-{index}"
+
+
 def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
     """
     Código institucional del DOCUMENTO, siempre en mayúsculas:
@@ -560,7 +590,19 @@ class SMReportBase:
         self.watermark_path = os.path.join(script_dir, watermark_filename)
 
         self.doc_code = build_doc_code(self.repo_name, self.TOOL_KEY, self.build_number)
+        self.run_code = build_run_code(self.repo_name, self.build_number)
         self.scan_date = datetime.now()
+
+        # HTML hermano, en la MISMA carpeta que los PDF. El enlace "Ver más" es
+        # relativo a propósito: quien descargue solo {REPO}_Reports_{CODE}/ se
+        # lleva los ocho PDF y el HTML juntos, y los enlaces siguen abriendo.
+        self.details_html = details_html_filename(self.repo_name, self.build_number)
+
+        # Ancla del hallazgo que se está maquetando. La fija el propio flujo de
+        # composición para que `cell()` sepa a qué sección del HTML enlazar
+        # cuando le toque recortar un valor; fuera de un hallazgo va vacía y
+        # entonces no se emite ningún enlace.
+        self._current_anchor = ""
 
         self.findings = []
         self.raw = None
@@ -612,18 +654,23 @@ class SMReportBase:
             spaceBefore=20, spaceAfter=13,
             borderColor=TURQUOISE_BORDER, borderWidth=H1_BORDER_WIDTH,
             borderPadding=7, borderRadius=0,
+            keepWithNext=1,
         ))
+        # keepWithNext en los tres niveles de título: sin él, un encabezado que
+        # cae al final de la página se queda solo y su tabla aparece en la
+        # siguiente, que es justo lo que hacía "Secretos por estado en el
+        # proyecto". El título viaja siempre con lo que introduce.
         add(ParagraphStyle(
             name="SMH2", fontName=FONT_BOLD, fontSize=FONT_SIZE_H2,
             leading=FONT_SIZE_H2 * 1.35, textColor=TURQUOISE,
-            spaceBefore=16, spaceAfter=7,
+            spaceBefore=16, spaceAfter=7, keepWithNext=1,
         ))
         # En el PDF del template el Heading 3 SÍ va en negrita, aunque el XML
         # del estilo diga lo contrario. Manda lo impreso.
         add(ParagraphStyle(
             name="SMH3", fontName=FONT_BOLD, fontSize=FONT_SIZE_H3,
             leading=FONT_SIZE_H3 * 1.35, textColor=TURQUOISE_LIGHT,
-            spaceBefore=10, spaceAfter=4,
+            spaceBefore=10, spaceAfter=4, keepWithNext=1,
         ))
         add(ParagraphStyle(
             name="SMBody", fontName=FONT_REGULAR, fontSize=FONT_SIZE_BODY,
@@ -804,10 +851,25 @@ class SMReportBase:
                                    leading=FONT_SIZE_SMALL * 1.25)
         return [Paragraph(f"<b>{esc(l)}</b>", style) for l in labels]
 
+    def ver_mas(self, anchor=None):
+        """
+        Enlace "Ver más" a la sección del hallazgo en el HTML de detalle.
+
+        Solo se emite donde hubo recorte: es la salida al contenido íntegro, no
+        un adorno. La ruta es relativa al propio PDF, de modo que la carpeta
+        {REPO}_Reports_{CODE}/ funciona descargada tal cual, sin servidor.
+        """
+        anchor = self._current_anchor if anchor is None else anchor
+        if not anchor:
+            return ""
+        href = f"{quote(self.details_html)}#{anchor}"
+        return f' <link href="{href}" color="#0563C1"><u>Ver más</u></link>'
+
     def cell(self, value, mono=False, dense=False, micro=False):
         """
         Celda de tabla. El texto se envuelve y, si supera DETAIL_MAX_CHARS, se
-        recorta terminando en "..." (regla de extensión de campo del módulo).
+        recorta terminando en "..." seguido del enlace "Ver más" al HTML de
+        detalle (regla de extensión de campo del módulo).
         """
         if mono:
             style = self.styles["SMMono"]
@@ -817,8 +879,11 @@ class SMReportBase:
             style = self.styles["SMCellDense"]
         else:
             style = self.styles["SMCell"]
-        texto, _ = clip_text(value)
-        return Paragraph(linkify(texto), style)
+        texto, recortado = clip_text(value)
+        markup = linkify(texto)
+        if recortado:
+            markup += self.ver_mas()
+        return Paragraph(markup, style)
 
     def sev_cell(self, severity, dense=False):
         sev = self.sev(severity)
@@ -831,6 +896,18 @@ class SMReportBase:
     def caption(self, text):
         """Pie de tabla en itálica gris, como los del template corporativo."""
         return Paragraph(esc(text), self.styles["SMCaption"])
+
+    @staticmethod
+    def spaced(table, before=SPACE_BEFORE_TABLE, after=SPACE_AFTER_TABLE):
+        """
+        Aire alrededor de una tabla, puesto en la tabla y no en un `Spacer`
+        aparte. Con un Spacer de por medio, el `keepWithNext` del título lo
+        ataría al espaciador en vez de a la tabla y el encabezado seguiría
+        quedándose solo al pie de la página.
+        """
+        table.spaceBefore = before
+        table.spaceAfter = after
+        return table
 
     # ── Portada y metadatos ────────────────────────────────────────────────
 
@@ -1019,8 +1096,7 @@ class SMReportBase:
         for idx, sev in enumerate(SEV_ORDER, start=1):
             style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
         t.setStyle(style)
-        el.append(Spacer(1, SPACE_BEFORE_TABLE))
-        el.append(t)
+        el.append(self.spaced(t, after=0))
         el.append(self.caption(
             "Tabla 2 — Distribución de hallazgos por severidad y rango CVSSv3"
         ))
@@ -1028,21 +1104,27 @@ class SMReportBase:
         for label, data in self.extra_stats.items():
             if not data:
                 continue
-            el.append(Paragraph(esc(label), self.styles["SMH2"]))
+            # Estas tablas pueden tener cientos de filas. Con keepWithNext,
+            # reportlab intenta encajar título y tabla juntos, no puede, y
+            # empuja el par a la página siguiente dejando media hoja vacía.
+            # Basta con exigir sitio para el título y unas pocas filas: la
+            # tabla arranca aquí y se parte sola por donde toque.
+            el.append(CondPageBreak(TABLE_MIN_SPACE))
+            titulo = Paragraph(esc(label), self.styles["SMH2"])
+            titulo.keepWithNext = 0
+            el.append(titulo)
             rows = [self._head_cells(["Concepto", "Cantidad"])]
             for key, value in sorted(data.items(), key=lambda kv: kv[1], reverse=True):
                 rows.append([self.cell(key), self.cell(value)])
             t = Table(rows, colWidths=[4.8 * inch, 1.7 * inch], repeatRows=1)
             t.setStyle(self._table_style())
-            el.append(Spacer(1, SPACE_BEFORE_TABLE))
-            el.append(t)
-            el.append(Spacer(1, SPACE_AFTER_TABLE))
+            el.append(self.spaced(t))
 
         return el
 
     def cvss_section(self):
         el = [
-            PageBreak(),
+            CondPageBreak(SECTION_MIN_SPACE),
             Paragraph("3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
                       self.styles["SMH1"]),
             Paragraph(
@@ -1086,9 +1168,7 @@ class SMReportBase:
         for idx, sev in enumerate(["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"], start=1):
             style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
         t.setStyle(style)
-        el.append(Spacer(1, SPACE_BEFORE_TABLE))
-        el.append(t)
-        el.append(Spacer(1, SPACE_AFTER_TABLE))
+        el.append(self.spaced(t))
         return el
 
     # ── Hallazgos ──────────────────────────────────────────────────────────
@@ -1106,7 +1186,7 @@ class SMReportBase:
 
     def findings_table_section(self):
         el = [
-            PageBreak(),
+            CondPageBreak(SECTION_MIN_SPACE),
             Paragraph(f"4. Hallazgos consolidados ({esc(self.TOOL_NAME)})",
                       self.styles["SMH1"]),
         ]
@@ -1179,10 +1259,14 @@ class SMReportBase:
         rows = [self._head_cells(columns, dense=True)]
         row_severities = []
 
-        for finding in findings:
+        # El orden de esta tabla es el mismo de la sección 5 y el del HTML, así
+        # que la posición sirve de ancla para el "Ver más" de cada fila.
+        for idx, finding in enumerate(findings, start=1):
+            self._current_anchor = finding_anchor(self.TOOL_KEY, idx)
             rows.append([self._densify(c, sev_column=(i == 0))
                          for i, c in enumerate(row_builder(finding))])
             row_severities.append(self.sev(finding.get("severity")))
+        self._current_anchor = ""
 
         table = Table(rows, colWidths=widths, repeatRows=1)
         style = self._table_style(body_font_size=font_size)
@@ -1232,7 +1316,7 @@ class SMReportBase:
 
     def findings_detail_section(self):
         el = [
-            PageBreak(),
+            CondPageBreak(SECTION_MIN_SPACE),
             Paragraph("5. Detalle completo de hallazgos", self.styles["SMH1"]),
         ]
 
@@ -1248,9 +1332,10 @@ class SMReportBase:
             "herramienta lo provee — autor y commit de origen. Los campos que superan "
             f"los {DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
             f"commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
-            f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}». El "
-            "contenido íntegro está en el JSON y el SARIF nativos de esta misma "
-            "ejecución.",
+            f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}» "
+            "seguido de un enlace <b>Ver más</b>. Ese enlace abre este mismo hallazgo, "
+            "con su contenido íntegro, en el archivo <b>Specific_Details</b> en formato "
+            "HTML que acompaña a estos PDF dentro de la misma carpeta.",
             self.styles["SMBody"],
         ))
 
@@ -1258,62 +1343,65 @@ class SMReportBase:
             sev = self.sev(finding.get("severity"))
             title = finding.get("rule") or finding.get("title") or "Hallazgo"
 
-            # Ficha del hallazgo. La casilla del título y la columna de
-            # etiquetas van en #1C1C1C con texto blanco — el mismo tratamiento
-            # que da el template a la fila de encabezado de sus tablas. La
-            # casilla de criticidad y la columna de valores quedan como están.
-            header = Table(
-                [[Paragraph(
-                    f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
-                    self.styles["SMCellHead"],
-                ),
-                  Paragraph(
-                      f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"],
-                  )]],
-                colWidths=[5.3 * inch, 1.2 * inch],
-            )
-            header.setStyle(TableStyle([
-                ("BACKGROUND", (0, 0), (0, 0), BLACK_HEADER),
-                ("BACKGROUND", (1, 0), (1, 0), SEV_FILL[sev]),
-                ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
-                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ("ALIGN", (1, 0), (1, 0), "CENTER"),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("LEFTPADDING", (0, 0), (-1, -1), 6),
-            ]))
+            # Cabecera y detalle van en UNA sola tabla de tres columnas.
+            #
+            # Antes eran dos tablas unidas con keepWithNext, y cuando la ficha
+            # no cabía entera en lo que restaba de página reportlab empujaba el
+            # par completo a la siguiente, dejando media hoja en blanco. Siendo
+            # una sola tabla se parte por filas allí donde llegue, sin huecos, y
+            # el título tampoco puede quedarse suelto: es su primera fila.
+            #
+            # El reparto de columnas lo resuelven dos SPAN: el título ocupa las
+            # dos primeras (5,3") y deja la criticidad en la tercera (1,2");
+            # cada valor ocupa la segunda y la tercera (5,0") junto a su
+            # etiqueta. Del template se conserva la única celda con relleno
+            # además de las de riesgo: la del título, en #1C1C1C sobre blanco.
+            anchor = finding_anchor(self.TOOL_KEY, idx)
+            rows = [[
+                Paragraph(f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
+                          self.styles["SMCellHead"]),
+                "",
+                Paragraph(f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"]),
+            ]]
 
-            el.append(Spacer(1, 0.16 * inch))
-            el.append(header)
-
-            # Todos los campos caben ya en la tabla: el recorte a
-            # DETAIL_MAX_CHARS acota su altura, así que ninguno se sale de la
-            # retícula para continuar como párrafo suelto.
-            rows = []
+            # El recorte a DETAIL_MAX_CHARS acota la altura de cada fila; lo
+            # recortado gana un "Ver más" hacia su sección del HTML de detalle.
             for label, value, mono in self.finding_detail_blocks(finding):
                 texto, recortado = clip_text(value)
                 etiqueta = partial_label(label) if recortado else label
+                markup = linkify(texto)
+                if recortado:
+                    markup += self.ver_mas(anchor)
                 rows.append([
-                    Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCellHead"]),
-                    Paragraph(linkify(texto),
+                    Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCell"]),
+                    Paragraph(markup,
                               self.styles["SMMono" if mono else "SMCell"]),
+                    "",
                 ])
 
-            if not rows:
-                continue
-
-            detail = Table(rows, colWidths=[1.5 * inch, 5.0 * inch])
-            detail.setStyle(TableStyle([
+            ficha = Table(rows,
+                          colWidths=[1.5 * inch, 3.8 * inch, 1.2 * inch])
+            estilo = TableStyle([
                 ("FONTSIZE", (0, 0), (-1, -1), 8),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
-                ("BACKGROUND", (0, 0), (0, -1), BLACK_HEADER),
                 ("TOPPADDING", (0, 0), (-1, -1), 4),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                 ("LEFTPADDING", (0, 0), (-1, -1), 6),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-            ]))
-            el.append(detail)
+                # Fila del título
+                ("SPAN", (0, 0), (1, 0)),
+                ("BACKGROUND", (0, 0), (1, 0), BLACK_HEADER),
+                ("BACKGROUND", (2, 0), (2, 0), SEV_FILL[sev]),
+                ("VALIGN", (0, 0), (-1, 0), "MIDDLE"),
+                ("ALIGN", (2, 0), (2, 0), "CENTER"),
+                ("TOPPADDING", (0, 0), (-1, 0), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
+            ])
+            for fila in range(1, len(rows)):
+                estilo.add("SPAN", (1, fila), (2, fila))
+            ficha.setStyle(estilo)
+            el.append(self.spaced(ficha, before=0.16 * inch, after=0))
 
         return el
 

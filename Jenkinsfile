@@ -1008,10 +1008,16 @@ docker_scan() {
         }
 
         // ═══════════════════════════════════════════════════════════════════
-        // 12 · REPORTES PDF (uno por motor)
+        // 12 · REPORTES PDF (uno por motor) + HTML DE DETALLE
         //
         // No se genera reporte consolidado: el veredicto agregado ya lo emite
         // el Quality Gate de la etapa anterior, en el log y en su JSON.
+        //
+        // Junto a los ocho PDF se deja {REPO}_Specific_Details_{CODE}.html, con
+        // el contenido íntegro de los campos que el PDF recorta a 300
+        // caracteres. Van en la MISMA carpeta a propósito: los enlaces "Ver
+        // más" de los PDF son relativos, así que quien se descargue solo
+        // {REPO}_Reports_{CODE}/ conserva la navegación entre ambos.
         // ═══════════════════════════════════════════════════════════════════
         stage('Generación de reportes PDF') {
             steps {
