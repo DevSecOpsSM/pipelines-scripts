@@ -4,23 +4,25 @@
 batch_generate_reports.py — Orquestador de reportes PDF · Simón Movilidad
 ==========================================================================
 
-Genera los ocho PDF individuales (uno por motor) más el reporte consolidado,
-respetando la estructura de directorios institucional:
+Genera los ocho PDF individuales (uno por motor) respetando la estructura de
+directorios institucional. {CODE} es el código de la ejecución
+(CYBER-{SIGLAS_REPO}-{BUILD}) y aparece en cada carpeta y cada archivo, de modo
+que un artefacto descomprimido nunca se confunde con el de otra corrida:
 
-    {REPO}_Cybersecurity_Reports/
-        {REPO}_KICS/              {REPO}_KICS_Report.{json,html,sarif}
-        {REPO}_Dependency_Check/  {REPO}_Dependency_Check_Report.{json,html,sarif}
-        {REPO}_Trivy/             {REPO}_Trivy_Report.{json,html,sarif}
-        {REPO}_Checkov/           {REPO}_Checkov_Report.{json,sarif}
-        {REPO}_Gitleaks/          {REPO}_Gitleaks_Report.{json,sarif}
-        {REPO}_Hadolint/          {REPO}_Hadolint_Report.{json,sarif}
-        {REPO}_Semgrep/           {REPO}_Semgrep_Report.{json,sarif}
-        {REPO}_SonarQube/         {REPO}_SonarQube_Report.json
-        {REPO}_Reports/           los nueve PDF
+    {REPO}_Cybersecurity_Reports_{CODE}/
+        {REPO}_KICS_{CODE}/              {REPO}_KICS_Report_{CODE}.{json,html,sarif}
+        {REPO}_Dependency_Check_{CODE}/  ...{json,html,sarif}
+        {REPO}_Trivy_{CODE}/             ...{json,html,sarif}
+        {REPO}_Checkov_{CODE}/           ...{json,sarif}
+        {REPO}_Gitleaks_{CODE}/          ...{json,sarif}
+        {REPO}_Hadolint_{CODE}/          ...{json,sarif}
+        {REPO}_Semgrep_{CODE}/           ...{json,sarif}
+        {REPO}_SonarQube_{CODE}/         ...json
+        {REPO}_Reports_{CODE}/           los ocho PDF
 
 Uso:
     python3 batch_generate_reports.py
-        --reports-dir {REPO}_Cybersecurity_Reports
+        --reports-dir {REPO}_Cybersecurity_Reports_{CODE}
         --repo NOMBRE --branch RAMA --build N
         [--commit SHA] [--repo-url URL] [--workdir RUTA]
 
@@ -39,6 +41,8 @@ from hadolint_to_pdf_report import HadolintReport
 from kics_to_pdf_report import KICSReport
 from owasp_to_pdf_report import OWASPReport
 from semgrep_to_pdf_report import SemgrepReport
+from sm_findings_loader import json_path_for
+from sm_report_style import build_run_code
 from sonarqube_to_pdf_report import SonarQubeReport
 from trivy_to_pdf_report import TrivyReport
 
@@ -78,7 +82,8 @@ def main():
 
     repo = args.repo
     base = args.reports_dir
-    pdf_dir = os.path.join(base, f"{repo}_Reports")
+    code = build_run_code(repo, args.build)
+    pdf_dir = os.path.join(base, f"{repo}_Reports_{code}")
     os.makedirs(pdf_dir, exist_ok=True)
 
     print()
@@ -88,6 +93,7 @@ def main():
     print(f"  Repositorio : {repo}")
     print(f"  Rama        : {args.branch}")
     print(f"  Ejecución   : Build #{args.build}")
+    print(f"  Código      : {code}")
     print(f"  Destino     : {pdf_dir}")
     print(LINE)
     print()
@@ -97,10 +103,8 @@ def main():
     failed = 0
 
     for folder_key, file_key, cls, pdf_name in PDF_JOBS:
-        json_path = os.path.join(
-            base, f"{repo}_{folder_key}", f"{repo}_{file_key}_Report.json"
-        )
-        pdf_path = os.path.join(pdf_dir, f"{repo}_{pdf_name}.pdf")
+        json_path = json_path_for(base, repo, folder_key, file_key, code)
+        pdf_path = os.path.join(pdf_dir, f"{repo}_{pdf_name}_{code}.pdf")
 
         if not os.path.exists(json_path) or os.path.getsize(json_path) == 0:
             print(f"  [OMITIDO]  {cls.TOOL_NAME:<26} sin JSON de entrada "
@@ -125,27 +129,6 @@ def main():
             print(f"  [ERROR]    {cls.TOOL_NAME:<26} {exc}")
             traceback.print_exc()
             failed += 1
-
-    # ── Reporte consolidado ────────────────────────────────────────────────
-    print()
-    print("  Generando reporte consolidado...")
-    consolidated_pdf = os.path.join(pdf_dir, f"{repo}_General_Report.pdf")
-    try:
-        from general_report_generator import GeneralReport
-        GeneralReport(
-            base, consolidated_pdf,
-            repo_name=repo, branch_name=args.branch, build_number=args.build,
-            commit_sha=args.commit, repo_url=args.repo_url,
-            workdir=args.workdir or os.getcwd(),
-        ).build()
-        size_kb = os.path.getsize(consolidated_pdf) / 1024
-        print(f"  [OK]       {'Reporte Consolidado':<26} {size_kb:>8.1f} KB  "
-              f"{os.path.basename(consolidated_pdf)}")
-        generated += 1
-    except Exception as exc:
-        print(f"  [ERROR]    {'Reporte Consolidado':<26} {exc}")
-        traceback.print_exc()
-        failed += 1
 
     print()
     print(LINE)

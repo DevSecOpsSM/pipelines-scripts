@@ -92,9 +92,12 @@ HEADER_RULE_W = 500.8       # ancho de la línea divisoria del encabezado
 WATERMARK_W = 467.3         # v:shape style width en header1.xml
 WATERMARK_H = 656.0         # v:shape style height en header1.xml
 # gain="19661f" (0.30) + blacklevel="22938f" (0.35) = efecto "decolorado" de Word.
-# Su equivalente visual en reportlab es un alfa bajo sobre la imagen original;
-# calibrado contra el PDF del template, donde el escudo se distingue con claridad.
-WATERMARK_ALPHA = 0.18
+# Su equivalente en reportlab es un alfa bajo sobre la imagen original. El valor
+# no se estima a ojo: se mide el gris del escudo en el PDF del template, que es
+# #EEEEEE (238). Con el gris de origen #6E6E6E (110) sobre blanco eso da
+# 255 - alfa x 145 = 238 --> alfa = 0.12. Con 0.18 el escudo salía en #E5E5E5,
+# perceptiblemente más presente que el del template.
+WATERMARK_ALPHA = 0.12
 
 # Tamaños y colores medidos sobre el PDF RENDERIZADO del template, no sobre el
 # XML: cuando ambos discrepan manda lo que se ve impreso. Diferencias detectadas
@@ -429,11 +432,25 @@ def abbreviate_repo(repo_name: str) -> str:
     return (siglas[:12] or "REPO").upper()
 
 
+def build_run_code(repo_name: str, build_number: str) -> str:
+    """
+    Código de la EJECUCIÓN, sin motor:
+
+        CYBER-{SIGLAS_REPO}-{BUILD_NUMBER}
+
+    Es el que nombra las carpetas y los archivos del artefacto, donde tiene que
+    valer lo mismo para los ocho motores (la carpeta raíz no puede llevar el
+    nombre de uno solo de ellos).
+    """
+    build = re.sub(r"\s+", "", str(build_number or "0"))
+    return f"CYBER-{abbreviate_repo(repo_name)}-{build}".upper()
+
+
 def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
     """
-    Construye el código institucional del documento, siempre en mayúsculas.
+    Código institucional del DOCUMENTO, siempre en mayúsculas:
 
-        SM-CYBER-{SIGLAS_REPO}-{MOTOR}-{BUILD_NUMBER}
+        CYBER-{SIGLAS_REPO}-{MOTOR}-{BUILD_NUMBER}
 
     Las siglas del repositorio van DENTRO del código: eso garantiza unicidad
     entre tareas de Jenkins distintas aunque ambas vayan por su build #1, y a la
@@ -442,7 +459,7 @@ def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
     identificación del análisis, de modo que la correspondencia es trazable.
     """
     build = re.sub(r"\s+", "", str(build_number or "0"))
-    return f"SM-CYBER-{abbreviate_repo(repo_name)}-{str(tool).upper()}-{build}".upper()
+    return f"CYBER-{abbreviate_repo(repo_name)}-{str(tool).upper()}-{build}".upper()
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -586,12 +603,15 @@ class SMReportBase:
         # Heading 1: recuadro completo turquesa #3ECAB6 a 1 pt.
         # El espacio anterior es amplio a propósito: en el template el cuerpo
         # nunca queda pegado al recuadro del título que le sigue.
+        # borderRadius=0: en el template el recuadro del Heading 1 es un borde
+        # `single` de Word, con esquinas rectas. Redondearlas lo delataba como
+        # generado por otra herramienta.
         add(ParagraphStyle(
             name="SMH1", fontName=FONT_BOLD, fontSize=FONT_SIZE_H1,
             leading=FONT_SIZE_H1 * 1.3, textColor=TEXT_BODY,
             spaceBefore=20, spaceAfter=13,
             borderColor=TURQUOISE_BORDER, borderWidth=H1_BORDER_WIDTH,
-            borderPadding=7, borderRadius=2,
+            borderPadding=7, borderRadius=0,
         ))
         add(ParagraphStyle(
             name="SMH2", fontName=FONT_BOLD, fontSize=FONT_SIZE_H2,
@@ -704,13 +724,8 @@ class SMReportBase:
         # conoce el total de páginas. Aquí solo se registra quién lo hará.
         canvas._sm_footer_painter = self._draw_footer
 
-        # En el template el encabezado (logo, identificación y regla) empieza en
-        # la página 2: la portada lleva únicamente la marca de agua.
-        if getattr(doc, "page", 1) == 1:
-            canvas.restoreState()
-            return
-
         # ── Logo de encabezado ──────────────────────────────────────────────
+        # Va en TODAS las páginas, portada incluida: así es en el template.
         if os.path.exists(self.logo_path):
             try:
                 canvas.drawImage(
@@ -737,9 +752,12 @@ class SMReportBase:
         canvas.drawRightString(right, header_top - line_h * 2, self.doc_code)
 
         # ── Regla divisoria del encabezado ──────────────────────────────────
+        # #3ECAB6 a 1 pt, igual que el `a:ln w=12700` del template. Antes iba en
+        # #00CCAF a 1,25 pt: un turquesa más saturado y un trazo más grueso que
+        # el del documento corporativo.
         rule_y = header_top - line_h * 2 - 7
-        canvas.setStrokeColor(TURQUOISE)
-        canvas.setLineWidth(1.25)
+        canvas.setStrokeColor(TURQUOISE_BORDER)
+        canvas.setLineWidth(1.0)
         canvas.line(left, rule_y, right, rule_y)
 
         canvas.restoreState()
@@ -1240,11 +1258,14 @@ class SMReportBase:
             sev = self.sev(finding.get("severity"))
             title = finding.get("rule") or finding.get("title") or "Hallazgo"
 
-            # Cabecera del hallazgo: sin relleno salvo la casilla de severidad,
-            # que es la única celda con color permitida por el template.
+            # Ficha del hallazgo. La casilla del título y la columna de
+            # etiquetas van en #1C1C1C con texto blanco — el mismo tratamiento
+            # que da el template a la fila de encabezado de sus tablas. La
+            # casilla de criticidad y la columna de valores quedan como están.
             header = Table(
                 [[Paragraph(
-                    f'<b>{idx}. {esc(clip_text(title)[0])}</b>', self.styles["SMCell"],
+                    f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
+                    self.styles["SMCellHead"],
                 ),
                   Paragraph(
                       f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"],
@@ -1252,6 +1273,7 @@ class SMReportBase:
                 colWidths=[5.3 * inch, 1.2 * inch],
             )
             header.setStyle(TableStyle([
+                ("BACKGROUND", (0, 0), (0, 0), BLACK_HEADER),
                 ("BACKGROUND", (1, 0), (1, 0), SEV_FILL[sev]),
                 ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
                 ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -1272,7 +1294,7 @@ class SMReportBase:
                 texto, recortado = clip_text(value)
                 etiqueta = partial_label(label) if recortado else label
                 rows.append([
-                    Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCell"]),
+                    Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCellHead"]),
                     Paragraph(linkify(texto),
                               self.styles["SMMono" if mono else "SMCell"]),
                 ])
@@ -1285,6 +1307,7 @@ class SMReportBase:
                 ("FONTSIZE", (0, 0), (-1, -1), 8),
                 ("VALIGN", (0, 0), (-1, -1), "TOP"),
                 ("GRID", (0, 0), (-1, -1), TABLE_BORDER_WIDTH, TABLE_BORDER),
+                ("BACKGROUND", (0, 0), (0, -1), BLACK_HEADER),
                 ("TOPPADDING", (0, 0), (-1, -1), 4),
                 ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                 ("LEFTPADDING", (0, 0), (-1, -1), 6),

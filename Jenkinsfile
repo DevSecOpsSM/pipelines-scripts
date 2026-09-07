@@ -90,14 +90,12 @@ pipeline {
                     env.REPO_NAME  = sh(
                         script: "basename -s .git '${params.REPO_URL}'",
                         returnStdout: true).trim()
-                    env.REPORT_DIR = "${env.REPO_NAME}_Cybersecurity_Reports"
                     env.SRC_DIR    = "${WORKSPACE}/src"
                     env.SONAR_PROJECT_KEY =
                         "${env.REPO_NAME}${params.SONAR_PROJECT_KEY_SUFFIX}"
 
                     echo "Repositorio : ${env.REPO_NAME}"
                     echo "Rama        : ${params.BRANCH_NAME}"
-                    echo "Reportes    : ${env.REPORT_DIR}"
                     echo "Sonar key   : ${env.SONAR_PROJECT_KEY}"
                 }
 
@@ -133,20 +131,10 @@ pipeline {
                     echo "Commit      : ${env.COMMIT_SHA}"
                 }
 
-                // Estructura de salida completa
-                sh '''
-                    set -e
-                    for TOOL in KICS Dependency_Check Trivy Checkov Gitleaks \
-                                Hadolint Semgrep SonarQube Reports; do
-                        mkdir -p "${REPORT_DIR}/${REPO_NAME}_${TOOL}"
-                    done
-                    mkdir -p tools
-                    echo "Estructura de reportes creada."
-                '''
-
                 // Utilidades del pipeline
                 sh '''
                     set -e
+                    mkdir -p tools
                     if [ ! -x tools/jq ]; then
                         curl -sSL -o tools/jq \
                             "https://github.com/jqlang/jq/releases/download/${JQ_VERSION}/jq-linux-amd64"
@@ -167,6 +155,48 @@ pipeline {
                         reportlab Pillow 2>/dev/null || \
                     python3 -m pip install --quiet reportlab Pillow
                     echo "Dependencias de reporte instaladas."
+                '''
+
+                script {
+                    // ── Código de la ejecución ───────────────────────────────
+                    // CYBER-{SIGLAS_REPO}-{BUILD}. Nombra la carpeta raíz, cada
+                    // subcarpeta y cada archivo del artefacto, así que un ZIP
+                    // descomprimido nunca se confunde con el de otra corrida.
+                    //
+                    // Se calcula llamando a la MISMA función que usan los
+                    // generadores de PDF, en vez de reimplementar aquí la regla
+                    // de las siglas: si las dos versiones se separaran, los
+                    // scripts buscarían los JSON en carpetas que el pipeline
+                    // nunca creó y los ocho reportes saldrían vacíos.
+                    env.DOC_CODE = sh(
+                        script: """
+                            cd '${WORKSPACE}/devsecops_tools' && python3 -c \
+                              'import sys; from sm_report_style import build_run_code; \
+                               print(build_run_code(sys.argv[1], sys.argv[2]))' \
+                              '${env.REPO_NAME}' '${env.BUILD_NUMBER}'
+                        """, returnStdout: true).trim()
+
+                    if (!env.DOC_CODE) {
+                        error('No se pudo calcular el código de la ejecución. ' +
+                              'Sin él las rutas del artefacto quedarían sin ' +
+                              'identificar y los reportes no encontrarían su JSON.')
+                    }
+
+                    env.REPORT_DIR =
+                        "${env.REPO_NAME}_Cybersecurity_Reports_${env.DOC_CODE}"
+
+                    echo "Código      : ${env.DOC_CODE}"
+                    echo "Reportes    : ${env.REPORT_DIR}"
+                }
+
+                // Estructura de salida completa
+                sh '''
+                    set -e
+                    for TOOL in KICS Dependency_Check Trivy Checkov Gitleaks \
+                                Hadolint Semgrep SonarQube Reports; do
+                        mkdir -p "${REPORT_DIR}/${REPO_NAME}_${TOOL}_${DOC_CODE}"
+                    done
+                    echo "Estructura de reportes creada."
                 '''
 
                 // ── Helper de escaneo en contenedor ──────────────────────────
@@ -294,7 +324,7 @@ docker_scan() {
                         # deben llegar literales a Semgrep, no expandidos por el shell.
                         set -f
                         . "${WORKSPACE}/tools/dockerscan.sh"
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Semgrep_${DOC_CODE}"
 
                         # Semgrep corre en contenedor, igual que los otros motores.
                         # Instalado con pip sobre el agente reventaba al arrancar
@@ -313,17 +343,17 @@ docker_scan() {
 
                         docker_scan "semgrep/semgrep:${SEMGREP_VERSION}" "$OUT" /out \
                             semgrep scan $RULES $EXCL \
-                            --json --output "/out/${REPO_NAME}_Semgrep_Report.json" \
+                            --json --output "/out/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.json" \
                             --timeout 300 --max-memory 4000 /scan 2>&1 | tail -12
 
                         docker_scan "semgrep/semgrep:${SEMGREP_VERSION}" "$OUT" /out \
                             semgrep scan $RULES $EXCL \
-                            --sarif --output "/out/${REPO_NAME}_Semgrep_Report.sarif" \
+                            --sarif --output "/out/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.sarif" \
                             --timeout 300 --max-memory 4000 /scan >/dev/null 2>&1
 
                         # Respaldo: si la imagen no está disponible se intenta con
                         # pip, incluyendo setuptools para cubrir pkg_resources.
-                        if [ ! -s "${OUT}/${REPO_NAME}_Semgrep_Report.json" ]; then
+                        if [ ! -s "${OUT}/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.json" ]; then
                             echo "Semgrep en contenedor no produjo salida; intentando con pip..."
                             python3 -m pip install --quiet --break-system-packages \
                                 setuptools "semgrep==${SEMGREP_VERSION}" >/dev/null 2>&1
@@ -331,20 +361,20 @@ docker_scan() {
                             if semgrep --version >/dev/null 2>&1; then
                                 cd "${SRC_DIR}"
                                 semgrep scan $RULES $EXCL \
-                                    --json --output "${OUT}/${REPO_NAME}_Semgrep_Report.json" \
+                                    --json --output "${OUT}/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.json" \
                                     --timeout 300 --max-memory 4000 . 2>&1 | tail -12
                                 semgrep scan $RULES $EXCL \
-                                    --sarif --output "${OUT}/${REPO_NAME}_Semgrep_Report.sarif" \
+                                    --sarif --output "${OUT}/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.sarif" \
                                     --timeout 300 --max-memory 4000 . >/dev/null 2>&1
                             fi
                         fi
 
-                        if [ -s "${OUT}/${REPO_NAME}_Semgrep_Report.json" ]; then
-                            echo "Semgrep OK: $(wc -c < "${OUT}/${REPO_NAME}_Semgrep_Report.json") bytes"
+                        if [ -s "${OUT}/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.json" ]; then
+                            echo "Semgrep OK: $(wc -c < "${OUT}/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.json") bytes"
                         else
                             echo "ERROR: Semgrep no se ejecutó. El análisis SAST NO se realizó."
                             echo '{"results":[],"errors":[{"message":"Semgrep no pudo ejecutarse; el analisis SAST no se realizo en esta corrida"}],"version":"0"}' \
-                                > "${OUT}/${REPO_NAME}_Semgrep_Report.json"
+                                > "${OUT}/${REPO_NAME}_Semgrep_Report_${DOC_CODE}.json"
                         fi
                         exit 0
                     '''
@@ -374,7 +404,7 @@ docker_scan() {
                             tar -xzf gl.tar.gz gitleaks && mv gitleaks tools/ && rm -f gl.tar.gz
                         fi
 
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Gitleaks"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Gitleaks_${DOC_CODE}"
                         RAW="${WORKSPACE}/gitleaks-raw.json"
 
                         # Sin --no-git: escanea el HISTORIAL COMPLETO. Los secretos
@@ -398,14 +428,14 @@ docker_scan() {
                           and ((.File // "") | startswith(".github/workflows") | not)
                           and ((.File // "") | contains("node_modules")  | not)
                           and ((.File // "") | contains("/vendor/")      | not)
-                        ) ]' "${RAW}" > "${OUT}/${REPO_NAME}_Gitleaks_Report.json" \
-                          || cp "${RAW}" "${OUT}/${REPO_NAME}_Gitleaks_Report.json"
+                        ) ]' "${RAW}" > "${OUT}/${REPO_NAME}_Gitleaks_Report_${DOC_CODE}.json" \
+                          || cp "${RAW}" "${OUT}/${REPO_NAME}_Gitleaks_Report_${DOC_CODE}.json"
 
                         # SARIF nativo
                         "${WORKSPACE}/tools/gitleaks" detect \
                             --source "${SRC_DIR}" \
                             --report-format sarif \
-                            --report-path "${OUT}/${REPO_NAME}_Gitleaks_Report.sarif" \
+                            --report-path "${OUT}/${REPO_NAME}_Gitleaks_Report_${DOC_CODE}.sarif" \
                             --redact --exit-code 0 >/dev/null 2>&1
                         exit 0
                     '''
@@ -430,7 +460,7 @@ docker_scan() {
                     sh '''
                         set +e
                         . "${WORKSPACE}/tools/dockerscan.sh"
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Trivy"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Trivy_${DOC_CODE}"
 
                         # UN SOLO escaneo; los otros dos formatos se derivan de su
                         # JSON con `trivy convert`. Antes se escaneaba tres veces
@@ -456,32 +486,32 @@ docker_scan() {
                             --skip-dirs /scan/target \
                             --skip-files /scan/Jenkinsfile \
                             --format json \
-                            --output "/out/${REPO_NAME}_Trivy_Report.json" \
+                            --output "/out/${REPO_NAME}_Trivy_Report_${DOC_CODE}.json" \
                             --timeout 15m 2>&1 | tail -6
 
                         # Para convertir, el JSON y la plantilla viajan al
                         # contenedor junto con el código (docker_scan copia SRC_DIR).
-                        if [ -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ]; then
-                            cp "${OUT}/${REPO_NAME}_Trivy_Report.json" \
+                        if [ -s "${OUT}/${REPO_NAME}_Trivy_Report_${DOC_CODE}.json" ]; then
+                            cp "${OUT}/${REPO_NAME}_Trivy_Report_${DOC_CODE}.json" \
                                "${SRC_DIR}/.trivy-results.json"
                             curl -sSL -o "${SRC_DIR}/.trivy-html.tpl" \
                                 https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl
 
                             docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
                                 convert --format sarif \
-                                --output "/out/${REPO_NAME}_Trivy_Report.sarif" \
+                                --output "/out/${REPO_NAME}_Trivy_Report_${DOC_CODE}.sarif" \
                                 /scan/.trivy-results.json 2>&1 | tail -4
 
                             docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
                                 convert --format template --template "@/scan/.trivy-html.tpl" \
-                                --output "/out/${REPO_NAME}_Trivy_Report.html" \
+                                --output "/out/${REPO_NAME}_Trivy_Report_${DOC_CODE}.html" \
                                 /scan/.trivy-results.json 2>&1 | tail -4
 
                             rm -f "${SRC_DIR}/.trivy-results.json" "${SRC_DIR}/.trivy-html.tpl"
 
                             # Respaldo: si `convert` no está disponible en esta
                             # versión de Trivy, se vuelve al escaneo por formato.
-                            if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report.sarif" ]; then
+                            if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report_${DOC_CODE}.sarif" ]; then
                                 echo "trivy convert no produjo SARIF; se repite el escaneo."
                                 docker_scan "aquasec/trivy:${TRIVY_VERSION}" "$OUT" /out \
                                     fs /scan --scanners vuln,secret,misconfig \
@@ -490,14 +520,14 @@ docker_scan() {
                                     --skip-dirs /scan/node_modules --skip-dirs /scan/vendor \
                                     --skip-files /scan/Jenkinsfile \
                                     --format sarif \
-                                    --output "/out/${REPO_NAME}_Trivy_Report.sarif" \
+                                    --output "/out/${REPO_NAME}_Trivy_Report_${DOC_CODE}.sarif" \
                                     --timeout 15m >/dev/null 2>&1
                             fi
                         fi
 
-                        if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report.json" ]; then
+                        if [ ! -s "${OUT}/${REPO_NAME}_Trivy_Report_${DOC_CODE}.json" ]; then
                             echo "ADVERTENCIA: Trivy no produjo resultados."
-                            echo '{"Results":[]}' > "${OUT}/${REPO_NAME}_Trivy_Report.json"
+                            echo '{"Results":[]}' > "${OUT}/${REPO_NAME}_Trivy_Report_${DOC_CODE}.json"
                         fi
                         exit 0
                     '''
@@ -522,7 +552,7 @@ docker_scan() {
                     sh '''
                         set +e
                         . "${WORKSPACE}/tools/dockerscan.sh"
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Dependency_Check"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Dependency_Check_${DOC_CODE}"
 
                         # La caché NVD vive en un volumen nombrado: los volúmenes
                         # sí funcionan en Docker-in-Docker (los gestiona el daemon),
@@ -561,13 +591,13 @@ docker_scan() {
 
                         # Dependency-Check no permite fijar el nombre del archivo.
                         cd "$OUT"
-                        [ -f dependency-check-report.json  ] && mv -f dependency-check-report.json  "${REPO_NAME}_Dependency_Check_Report.json"
-                        [ -f dependency-check-report.html  ] && mv -f dependency-check-report.html  "${REPO_NAME}_Dependency_Check_Report.html"
-                        [ -f dependency-check-report.sarif ] && mv -f dependency-check-report.sarif "${REPO_NAME}_Dependency_Check_Report.sarif"
+                        [ -f dependency-check-report.json  ] && mv -f dependency-check-report.json  "${REPO_NAME}_Dependency_Check_Report_${DOC_CODE}.json"
+                        [ -f dependency-check-report.html  ] && mv -f dependency-check-report.html  "${REPO_NAME}_Dependency_Check_Report_${DOC_CODE}.html"
+                        [ -f dependency-check-report.sarif ] && mv -f dependency-check-report.sarif "${REPO_NAME}_Dependency_Check_Report_${DOC_CODE}.sarif"
 
-                        if [ ! -s "${REPO_NAME}_Dependency_Check_Report.json" ]; then
+                        if [ ! -s "${REPO_NAME}_Dependency_Check_Report_${DOC_CODE}.json" ]; then
                             echo "ADVERTENCIA: Dependency-Check no produjo reporte JSON."
-                            echo '{"dependencies":[]}' > "${REPO_NAME}_Dependency_Check_Report.json"
+                            echo '{"dependencies":[]}' > "${REPO_NAME}_Dependency_Check_Report_${DOC_CODE}.json"
                         fi
                         exit 0
                     '''
@@ -592,7 +622,7 @@ docker_scan() {
                     sh '''
                         set +e
                         . "${WORKSPACE}/tools/dockerscan.sh"
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_KICS"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_KICS_${DOC_CODE}"
 
                         # KICS escribe el HTML y el SARIF pero NO el JSON cuando se
                         # le piden los tres formatos a la vez (verificado: el
@@ -625,7 +655,7 @@ docker_scan() {
                         echo "Archivos devueltos por KICS: $(ls -A . | tr '\\n' ' ')"
 
                         for EXT in json html sarif; do
-                            DEST="${REPO_NAME}_KICS_Report.${EXT}"
+                            DEST="${REPO_NAME}_KICS_Report_${DOC_CODE}.${EXT}"
                             if [ -s "kics-report.${EXT}" ]; then
                                 mv -f "kics-report.${EXT}" "$DEST"
                             elif [ ! -s "$DEST" ]; then
@@ -638,12 +668,12 @@ docker_scan() {
                             fi
                         done
 
-                        if [ ! -s "${REPO_NAME}_KICS_Report.json" ]; then
+                        if [ ! -s "${REPO_NAME}_KICS_Report_${DOC_CODE}.json" ]; then
                             echo "ADVERTENCIA: KICS no produjo reporte JSON."
                             echo '{"queries":[],"severity_counters":{}}' \
-                                > "${REPO_NAME}_KICS_Report.json"
+                                > "${REPO_NAME}_KICS_Report_${DOC_CODE}.json"
                         else
-                            echo "KICS JSON OK: $(wc -c < "${REPO_NAME}_KICS_Report.json") bytes"
+                            echo "KICS JSON OK: $(wc -c < "${REPO_NAME}_KICS_Report_${DOC_CODE}.json") bytes"
                         fi
                         exit 0
                     '''
@@ -668,7 +698,7 @@ docker_scan() {
                     sh '''
                         set +e
                         . "${WORKSPACE}/tools/dockerscan.sh"
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Checkov"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Checkov_${DOC_CODE}"
 
                         # Sin --framework: se evalúan todos los frameworks que
                         # Checkov detecte (Dockerfile, Kubernetes, secretos,
@@ -689,13 +719,13 @@ docker_scan() {
                             --soft-fail 2>&1 | tail -10
 
                         cd "$OUT"
-                        [ -f results_json.json  ] && mv -f results_json.json  "${REPO_NAME}_Checkov_Report.json"
-                        [ -f results_sarif.sarif ] && mv -f results_sarif.sarif "${REPO_NAME}_Checkov_Report.sarif"
+                        [ -f results_json.json  ] && mv -f results_json.json  "${REPO_NAME}_Checkov_Report_${DOC_CODE}.json"
+                        [ -f results_sarif.sarif ] && mv -f results_sarif.sarif "${REPO_NAME}_Checkov_Report_${DOC_CODE}.sarif"
 
-                        if [ ! -s "${REPO_NAME}_Checkov_Report.json" ]; then
+                        if [ ! -s "${REPO_NAME}_Checkov_Report_${DOC_CODE}.json" ]; then
                             echo "ADVERTENCIA: Checkov no produjo reporte JSON."
                             echo '{"results":{"failed_checks":[],"passed_checks":[]},"summary":{}}' \
-                                > "${REPO_NAME}_Checkov_Report.json"
+                                > "${REPO_NAME}_Checkov_Report_${DOC_CODE}.json"
                         fi
                         exit 0
                     '''
@@ -719,7 +749,7 @@ docker_scan() {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     sh '''
                         set +e
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Hadolint"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Hadolint_${DOC_CODE}"
 
                         if [ ! -x tools/hadolint ]; then
                             curl -sSL -o tools/hadolint \
@@ -748,16 +778,16 @@ docker_scan() {
 
                         if [ -z "$FILES" ]; then
                             echo "Sin Dockerfiles en el repositorio."
-                            echo '[]' > "${OUT}/${REPO_NAME}_Hadolint_Report.json"
-                            echo '{"version":"2.1.0","runs":[]}' > "${OUT}/${REPO_NAME}_Hadolint_Report.sarif"
+                            echo '[]' > "${OUT}/${REPO_NAME}_Hadolint_Report_${DOC_CODE}.json"
+                            echo '{"version":"2.1.0","runs":[]}' > "${OUT}/${REPO_NAME}_Hadolint_Report_${DOC_CODE}.sarif"
                         else
                             echo "Dockerfiles analizados:"; echo "$FILES"
                             "${WORKSPACE}/tools/hadolint" --format json  $FILES \
-                                > "${OUT}/${REPO_NAME}_Hadolint_Report.json"  2>/dev/null
+                                > "${OUT}/${REPO_NAME}_Hadolint_Report_${DOC_CODE}.json"  2>/dev/null
                             "${WORKSPACE}/tools/hadolint" --format sarif $FILES \
-                                > "${OUT}/${REPO_NAME}_Hadolint_Report.sarif" 2>/dev/null
-                            [ -s "${OUT}/${REPO_NAME}_Hadolint_Report.json" ] || \
-                                echo '[]' > "${OUT}/${REPO_NAME}_Hadolint_Report.json"
+                                > "${OUT}/${REPO_NAME}_Hadolint_Report_${DOC_CODE}.sarif" 2>/dev/null
+                            [ -s "${OUT}/${REPO_NAME}_Hadolint_Report_${DOC_CODE}.json" ] || \
+                                echo '[]' > "${OUT}/${REPO_NAME}_Hadolint_Report_${DOC_CODE}.json"
                         fi
                         exit 0
                     '''
@@ -903,7 +933,7 @@ docker_scan() {
                             rm -f "${WORKSPACE}/.sonar_scan_ok"
                         fi
 
-                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_SonarQube"
+                        OUT="${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_SonarQube_${DOC_CODE}"
 
                         # Si el escaneo de esta corrida no se completó, la API de
                         # SonarQube seguiría devolviendo el ÚLTIMO análisis exitoso
@@ -917,7 +947,7 @@ docker_scan() {
                                 '{"projectKey":"","sonarUrl":"","measures":{},"issues":[],"hotspots":[],"qualityGate":{},"scanError":"El analisis de SonarQube no se completo en esta ejecucion (estado del Compute Engine: ' \
                                 "${CE_STATUS}" \
                                 '). No hay datos atribuibles a este commit; la ausencia de hallazgos NO significa que el codigo este limpio."}' \
-                                > "${OUT}/${REPO_NAME}_SonarQube_Report.json"
+                                > "${OUT}/${REPO_NAME}_SonarQube_Report_${DOC_CODE}.json"
                         fi
 
                         cd "${WORKSPACE}/devsecops_tools"
@@ -927,16 +957,16 @@ docker_scan() {
                                 --sonar-url "${SONAR_HOST_URL_LOCAL}" \
                                 --token "${SONAR_TOKEN}" \
                                 --project-key "${SONAR_PROJECT_KEY}" \
-                                --json-out "${OUT}/${REPO_NAME}_SonarQube_Report.json" \
-                                --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_SonarQube_Quality_Analysis.pdf" \
+                                --json-out "${OUT}/${REPO_NAME}_SonarQube_Report_${DOC_CODE}.json" \
+                                --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports_${DOC_CODE}/${REPO_NAME}_SonarQube_Quality_Analysis_${DOC_CODE}.pdf" \
                                 --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
                                 --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
                                 --repo-url "${REPO_URL}"
                         else
                             python3 sonarqube_to_pdf_report.py \
                                 --mode file \
-                                --json-in "${OUT}/${REPO_NAME}_SonarQube_Report.json" \
-                                --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_SonarQube_Quality_Analysis.pdf" \
+                                --json-in "${OUT}/${REPO_NAME}_SonarQube_Report_${DOC_CODE}.json" \
+                                --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports_${DOC_CODE}/${REPO_NAME}_SonarQube_Quality_Analysis_${DOC_CODE}.pdf" \
                                 --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
                                 --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
                                 --repo-url "${REPO_URL}"
@@ -964,7 +994,7 @@ docker_scan() {
                             --commit "${COMMIT_SHA}" \
                             --repo-url "${REPO_URL}" \
                             --workdir "${SRC_DIR}" \
-                            --json-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports/${REPO_NAME}_Quality_Gate.json" \
+                            --json-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports_${DOC_CODE}/${REPO_NAME}_Quality_Gate_${DOC_CODE}.json" \
                             --fail-on-block
                     ''', returnStatus: true)
 
@@ -978,7 +1008,10 @@ docker_scan() {
         }
 
         // ═══════════════════════════════════════════════════════════════════
-        // 12 · REPORTES PDF (8 individuales + consolidado)
+        // 12 · REPORTES PDF (uno por motor)
+        //
+        // No se genera reporte consolidado: el veredicto agregado ya lo emite
+        // el Quality Gate de la etapa anterior, en el log y en su JSON.
         // ═══════════════════════════════════════════════════════════════════
         stage('Generación de reportes PDF') {
             steps {
@@ -1037,7 +1070,7 @@ docker_scan() {
             // env.REPORT_DIR explícito: en post{} la variable puede no estar en
             // el binding de Groovy si el pipeline abortó antes del primer stage.
             script {
-                def dir = env.REPORT_DIR ?: '*_Cybersecurity_Reports'
+                def dir = env.REPORT_DIR ?: '*_Cybersecurity_Reports_*'
                 archiveArtifacts artifacts: "${dir}/**/*",
                                  allowEmptyArchive: true,
                                  fingerprint: false

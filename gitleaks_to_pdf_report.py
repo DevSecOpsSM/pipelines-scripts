@@ -35,11 +35,22 @@ from sm_report_style import SMReportBase, standard_cli
 
 
 def redact(value: str) -> str:
-    """Redacta el secreto conservando extremos suficientes para identificarlo."""
+    """
+    Quema el secreto por completo.
+
+    Antes se conservaban los cuatro primeros y los cuatro últimos caracteres
+    para poder identificar la credencial de un vistazo. No se hace más: esos
+    ocho caracteres son material de la credencial y el PDF es un documento
+    distribuible. Del valor solo queda su longitud, que basta para reconocerlo
+    contra el gestor de secretos sin reimprimir nada de él.
+
+    Se aplica igual al hallazgo activo en el árbol de trabajo y al que solo
+    existe en el historial: en ambos casos la credencial está comprometida.
+    """
     text = str(value or "")
-    if len(text) <= 8:
-        return "········"
-    return f"{text[:4]}{'·' * 12}{text[-4:]}"
+    if not text:
+        return "No informado"
+    return f"{'·' * 20} ({len(text)} caracteres)"
 
 
 class GitleaksReport(SMReportBase):

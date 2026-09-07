@@ -12,11 +12,12 @@ generadora correspondiente y toma su lista `findings` ya normalizada. Así el
 Quality Gate, el reporte consolidado y los PDF individuales SIEMPRE reportan
 exactamente los mismos números — es imposible que se desincronicen.
 
-Estructura de directorios esperada (la que produce el Jenkinsfile):
+Estructura de directorios esperada (la que produce el Jenkinsfile), donde
+{CODE} es el código de la ejecución CYBER-{SIGLAS_REPO}-{BUILD}:
 
-    {REPO}_Cybersecurity_Reports/
-        {REPO}_KICS/{REPO}_KICS_Report.json
-        {REPO}_Semgrep/{REPO}_Semgrep_Report.json
+    {REPO}_Cybersecurity_Reports_{CODE}/
+        {REPO}_KICS_{CODE}/{REPO}_KICS_Report_{CODE}.json
+        {REPO}_Semgrep_{CODE}/{REPO}_Semgrep_Report_{CODE}.json
         ...
 """
 
@@ -31,7 +32,7 @@ from semgrep_to_pdf_report import SemgrepReport
 from sonarqube_to_pdf_report import SonarQubeReport
 from trivy_to_pdf_report import TrivyReport
 
-from sm_report_style import SEV_ORDER
+from sm_report_style import SEV_ORDER, build_run_code
 
 # (clave_carpeta, sufijo_archivo, clase, nombre_visible, categoría)
 TOOLS = [
@@ -47,12 +48,12 @@ TOOLS = [
 ]
 
 
-def json_path_for(base_dir, repo_name, folder_key, file_key):
+def json_path_for(base_dir, repo_name, folder_key, file_key, code):
     """Construye la ruta del JSON nativo de una herramienta."""
     return os.path.join(
         base_dir,
-        f"{repo_name}_{folder_key}",
-        f"{repo_name}_{file_key}_Report.json",
+        f"{repo_name}_{folder_key}_{code}",
+        f"{repo_name}_{file_key}_Report_{code}.json",
     )
 
 
@@ -74,9 +75,10 @@ def load_all(base_dir, repo_name, branch_name="", build_number="0",
         }
     """
     results = []
+    code = build_run_code(repo_name, build_number)
 
     for folder_key, file_key, cls, display_name, category in TOOLS:
-        path = json_path_for(base_dir, repo_name, folder_key, file_key)
+        path = json_path_for(base_dir, repo_name, folder_key, file_key, code)
 
         kwargs = dict(
             repo_name=repo_name, branch_name=branch_name,
