@@ -80,6 +80,9 @@ def main():
     parser.add_argument("--commit", default="")
     parser.add_argument("--repo-url", default="")
     parser.add_argument("--workdir", default="")
+    parser.add_argument("--details-base-url", default="",
+                        help="URL absoluta de la carpeta que publica el HTML de "
+                             "detalle. Sin ella los PDF no llevan enlaces 'Ver más'.")
     args = parser.parse_args()
 
     repo = args.repo
@@ -117,6 +120,7 @@ def main():
         kwargs = dict(
             repo_name=repo, branch_name=args.branch, build_number=args.build,
             commit_sha=args.commit, repo_url=args.repo_url,
+            details_base_url=args.details_base_url,
         )
         if cls is GitleaksReport:
             kwargs["workdir"] = args.workdir or os.getcwd()

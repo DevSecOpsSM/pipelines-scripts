@@ -468,6 +468,7 @@ def main():
     parser.add_argument("--build", default="0")
     parser.add_argument("--commit", default="")
     parser.add_argument("--repo-url", default="")
+    parser.add_argument("--details-base-url", default="")
     args = parser.parse_args()
 
     if args.mode == "api":
@@ -495,6 +496,7 @@ def main():
         repo_name=args.repo, branch_name=args.branch,
         build_number=args.build, commit_sha=args.commit,
         repo_url=args.repo_url,
+        details_base_url=args.details_base_url,
     ).build()
 
 

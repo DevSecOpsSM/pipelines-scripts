@@ -280,35 +280,6 @@ DETAIL_MAX_CHARS = 300
 ELLIPSIS = "..."
 
 
-# Tamaño de bloque al trocear texto para el anexo. El corte se hace SIEMPRE en
-# frontera de línea o de espacio: no parte palabras ni pierde un solo carácter.
-# Un `Paragraph` único de decenas de miles de caracteres se compone, pero es
-# lento y difícil de paginar bien; troceado fluye igual y sale mucho más rápido.
-CHUNK_SIZE = 2500
-
-
-def split_long_text(value, chunk_size=CHUNK_SIZE):
-    """Trocea texto extenso SIN perder contenido: la concatenación es exacta."""
-    text = str(value or "")
-    if len(text) <= chunk_size:
-        return [text] if text else []
-
-    chunks = []
-    remaining = text
-    while len(remaining) > chunk_size:
-        window = remaining[:chunk_size]
-        cut = window.rfind("\n")
-        if cut < chunk_size // 2:
-            cut = window.rfind(" ")
-        if cut < chunk_size // 2:
-            cut = chunk_size
-        chunks.append(remaining[:cut])
-        remaining = remaining[cut:]
-    if remaining:
-        chunks.append(remaining)
-    return chunks
-
-
 def clip_text(value, limit=DETAIL_MAX_CHARS):
     """
     Recorta un valor a `limit` caracteres marcando el corte con "...".
@@ -505,22 +476,65 @@ def finding_anchor(tool_key: str, index: int) -> str:
     return f"{str(tool_key).upper()}-{index}"
 
 
-def annex_anchor(tool_key: str, index: int) -> str:
+def details_url(base_url: str, html_name: str, anchor: str) -> str:
     """
-    Destino del "Ver más" DENTRO del propio PDF (sección 6, el anexo).
+    URL del hallazgo dentro del HTML de detalle, en forma ABSOLUTA.
 
-    Por qué el enlace no sale del PDF: un URI sin esquema ("archivo.html#x")
-    no es una ruta relativa para un navegador, es un nombre de host. Chrome lo
-    resuelve como http://archivo.html/ y responde DNS_PROBE_FINISHED_NXDOMAIN.
-    Acrobat sí lo resolvería contra la carpeta del documento, pero el
-    comportamiento depende del visor y del origen (artefacto de Jenkins, disco
-    local, Drive), así que no hay forma de hacerlo universal.
+    Tiene que ser absoluta y no hay alternativa. Un URI sin esquema
+    ("archivo.html#ancla") no es una ruta relativa para un navegador: es un
+    nombre de host, y Chrome lo resuelve como http://archivo.html/ devolviendo
+    DNS_PROBE_FINISHED_NXDOMAIN. Se probaron los otros dos mecanismos que el
+    formato PDF ofrece para salir del documento y ninguno sirve:
 
-    Un salto interno, en cambio, se resuelve al construir el PDF y lo soportan
-    todos los visores. Funciona igual descargado, dentro de un ZIP, servido por
-    Jenkins o previsualizado en Drive, y sin conexión.
+      · /GoToR (ir a un destino en otro archivo): reportlab lo emite mal —
+        pega el ancla dentro del nombre de archivo y fija /D[0 ...], o sea la
+        página 0 — y PDFium, el visor de Chrome, no navega esas acciones.
+      · Contenido opcional (/OCG + /SetOCGState), que permitiría desplegar y
+        plegar bloques: reportlab no lo soporta en absoluto, y aunque lo
+        hiciera un PDF no re-fluye, así que habría que reservar el espacio del
+        contenido desplegado y no se ahorraría nada.
+
+    Sin `base_url` no se emite enlace alguno: es preferible que el lector no
+    vea "Ver más" a que vea uno que lleva a un error de DNS.
     """
-    return f"ANEXO-{str(tool_key).upper()}-{index}"
+    base = str(base_url or "").strip()
+    if not base:
+        return ""
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", base):
+        return ""
+    return f"{base.rstrip('/')}/{quote(html_name)}#{anchor}"
+
+
+def build_run_code(repo_name: str, build_number: str) -> str:
+    """
+    Código de la EJECUCIÓN, sin motor:
+
+        CYBER-{SIGLAS_REPO}-{BUILD_NUMBER}
+
+    Es el que nombra las carpetas y los archivos del artefacto, donde tiene que
+    valer lo mismo para los ocho motores (la carpeta raíz no puede llevar el
+    nombre de uno solo de ellos).
+    """
+    build = re.sub(r"\s+", "", str(build_number or "0"))
+    return f"CYBER-{abbreviate_repo(repo_name)}-{build}".upper()
+
+
+def details_html_filename(repo_name: str, build_number: str) -> str:
+    """Nombre del HTML de detalle completo, hermano de los PDF."""
+    return (f"{repo_name}_Specific_Details_"
+            f"{build_run_code(repo_name, build_number)}.html")
+
+
+def finding_anchor(tool_key: str, index: int) -> str:
+    """
+    Ancla de un hallazgo dentro del HTML de detalle.
+
+    El índice es la posición del hallazgo en el orden por severidad de su
+    herramienta — el mismo que numera la sección 5 del PDF. Ambos lados lo
+    derivan de `_sorted_findings()`, así que el enlace del PDF y la sección del
+    HTML no pueden desalinearse.
+    """
+    return f"{str(tool_key).upper()}-{index}"
 
 
 def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
@@ -600,6 +614,7 @@ class SMReportBase:
 
     def __init__(self, json_path, pdf_path, repo_name="", branch_name="",
                  build_number="0", commit_sha="", repo_url="",
+                 details_base_url="",
                  logo_filename="Header_Simon.png",
                  watermark_filename="Escudo_Simon_Watermark.png"):
         self.json_path = json_path
@@ -609,6 +624,9 @@ class SMReportBase:
         self.build_number = str(build_number or "0")
         self.commit_sha = commit_sha or ""
         self.repo_url = repo_url or ""
+        # URL absoluta de la carpeta que publica el HTML de detalle. Vacía =
+        # no se emiten enlaces "Ver más" (ver `details_url`).
+        self.details_base_url = details_base_url or ""
 
         script_dir = os.path.dirname(os.path.abspath(__file__))
         self.logo_path = os.path.join(script_dir, logo_filename)
@@ -618,9 +636,10 @@ class SMReportBase:
         self.run_code = build_run_code(self.repo_name, self.build_number)
         self.scan_date = datetime.now()
 
-        # HTML hermano, en la MISMA carpeta que los PDF. El enlace "Ver más" es
-        # relativo a propósito: quien descargue solo {REPO}_Reports_{CODE}/ se
-        # lleva los ocho PDF y el HTML juntos, y los enlaces siguen abriendo.
+        # HTML hermano de los PDF, con el contenido íntegro de lo que aquí se
+        # recorta. Viaja en la misma carpeta para poder leerlo sin conexión, y
+        # además se publica en `details_base_url`, que es adonde apuntan los
+        # enlaces "Ver más".
         self.details_html = details_html_filename(self.repo_name, self.build_number)
 
         # Ancla del hallazgo que se está maquetando. La fija el propio flujo de
@@ -628,7 +647,6 @@ class SMReportBase:
         # cuando le toque recortar un valor; fuera de un hallazgo va vacía y
         # entonces no se emite ningún enlace.
         self._current_anchor = ""
-        self._annex_cache = None
         self.total_pages = 0
 
         self.findings = []
@@ -882,15 +900,19 @@ class SMReportBase:
 
     def ver_mas(self, anchor=None):
         """
-        Enlace "Ver más" al anexo de este mismo PDF (ver `annex_anchor`).
+        Enlace "Ver más" al hallazgo dentro del HTML de detalle.
 
         Solo se emite donde hubo recorte: es la salida al contenido íntegro, no
-        un adorno.
+        un adorno. Y solo si hay una URL base absoluta (ver `details_url`): sin
+        ella se recorta igual, pero sin enlace.
         """
         anchor = self._current_anchor if anchor is None else anchor
         if not anchor:
             return ""
-        return f' <link href="#{anchor}" color="#0563C1"><u>Ver más</u></link>'
+        url = details_url(self.details_base_url, self.details_html, anchor)
+        if not url:
+            return ""
+        return f' <link href="{url}" color="#0563C1"><u>Ver más</u></link>'
 
     def cell(self, value, mono=False, dense=False, micro=False):
         """
@@ -998,7 +1020,6 @@ class SMReportBase:
             "3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
             f"4. Hallazgos consolidados ({self.TOOL_NAME})",
             "5. Detalle completo de hallazgos",
-            "6. Anexo — contenido completo de los campos recortados",
         ]
 
     def toc(self):
@@ -1289,12 +1310,8 @@ class SMReportBase:
 
         # El orden de esta tabla es el mismo de la sección 5 y el del HTML, así
         # que la posición sirve de ancla para el "Ver más" de cada fila.
-        entries = self.annex_entries()
         for idx, finding in enumerate(findings, start=1):
-            # Sin bloque en el anexo no hay a dónde enlazar: la celda se recorta
-            # igual, pero sin "Ver más". Nunca se emite un enlace roto.
-            self._current_anchor = (annex_anchor(self.TOOL_KEY, idx)
-                                    if idx in entries else "")
+            self._current_anchor = finding_anchor(self.TOOL_KEY, idx)
             rows.append([self._densify(c, sev_column=(i == 0))
                          for i, c in enumerate(row_builder(finding))])
             row_severities.append(self.sev(finding.get("severity")))
@@ -1346,80 +1363,6 @@ class SMReportBase:
                 blocks.append((label, value, mono))
         return blocks
 
-    def annex_entries(self):
-        """
-        Campos que hubo que recortar, por hallazgo: {índice: [(etiqueta, valor,
-        mono), ...]}. Es lo que va al anexo y lo que decide qué hallazgos
-        reciben un "Ver más". Se calcula una sola vez y se reutiliza.
-        """
-        if getattr(self, "_annex_cache", None) is None:
-            cache = {}
-            for idx, finding in enumerate(self._sorted_findings(), start=1):
-                recortados = [
-                    (label, value, mono)
-                    for label, value, mono in self.finding_detail_blocks(finding)
-                    if len(str(value or "")) > DETAIL_MAX_CHARS
-                ]
-                if recortados:
-                    cache[idx] = recortados
-            self._annex_cache = cache
-        return self._annex_cache
-
-    def annex_section(self):
-        """
-        6. Anexo — el contenido íntegro de todo lo que las tablas recortaron.
-
-        Va fuera de la retícula, como párrafos sueltos, que es lo único que
-        pagina sin límite en reportlab: una celda más alta que la página aborta
-        la generación del PDF, y por eso el cuerpo del informe recorta.
-        """
-        entries = self.annex_entries()
-        if not entries:
-            return []
-
-        total_campos = sum(len(v) for v in entries.values())
-        el = [
-            CondPageBreak(SECTION_MIN_SPACE),
-            Paragraph("6. Anexo — contenido completo de los campos recortados",
-                      self.styles["SMH1"]),
-            Paragraph(
-                f"Se reproducen íntegros los <b>{total_campos}</b> campos que las "
-                f"secciones anteriores presentaron recortados, correspondientes a "
-                f"<b>{len(entries)}</b> hallazgo(s). Cada enlace <b>Ver más</b> del "
-                f"documento lleva directamente al bloque de su hallazgo. La "
-                f"numeración es la misma de la sección 5.",
-                self.styles["SMBody"],
-            ),
-        ]
-
-        ordenados = self._sorted_findings()
-        for idx in sorted(entries):
-            finding = ordenados[idx - 1]
-            titulo = finding.get("rule") or finding.get("title") or "Hallazgo"
-            # El <a name=.../> es el destino al que saltan los "Ver más".
-            el.append(Paragraph(
-                f'<a name="{annex_anchor(self.TOOL_KEY, idx)}"/>'
-                f'6.{idx} Hallazgo {idx} — {esc(clip_text(titulo)[0])}',
-                self.styles["SMH2"],
-            ))
-            ubicacion = finding.get("location") or finding.get("file")
-            if ubicacion:
-                el.append(Paragraph(
-                    f"<b>Ubicación:</b> {esc(clip_text(ubicacion)[0])}",
-                    self.styles["SMBody"],
-                ))
-
-            for label, value, mono in entries[idx]:
-                el.append(Paragraph(esc(label), self.styles["SMH3"]))
-                estilo = self.styles["SMMono"] if mono else self.styles["SMBody"]
-                for chunk in split_long_text(value):
-                    # Los saltos de línea sí se respetan aquí: en un fragmento
-                    # de código o un flujo de ejecución son parte del dato.
-                    el.append(Paragraph(
-                        esc(chunk).replace("\n", "<br/>"), estilo))
-
-        return el
-
     def findings_detail_section(self):
         el = [
             CondPageBreak(SECTION_MIN_SPACE),
@@ -1439,11 +1382,12 @@ class SMReportBase:
             f"los {DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
             f"commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
             f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}» "
-            "seguido de un enlace <b>Ver más</b> que salta al anexo de la sección 6 "
-            "de este mismo documento, donde ese campo figura completo. El mismo "
-            "contenido, junto al de los otros siete motores, está también en el "
-            "archivo <b>Specific_Details</b> en formato HTML que acompaña a estos "
-            "PDF en la misma carpeta.",
+            + ("seguido de un enlace <b>Ver más</b> que abre ese mismo hallazgo, "
+               "con su contenido íntegro, en el informe HTML de esta ejecución."
+               if details_url(self.details_base_url, self.details_html, "x")
+               else "y su contenido íntegro está en el archivo "
+                    "<b>Specific_Details</b> en formato HTML que acompaña a "
+                    "estos PDF en la misma carpeta."),
             self.styles["SMBody"],
         ))
 
@@ -1464,8 +1408,7 @@ class SMReportBase:
             # cada valor ocupa la segunda y la tercera (5,0") junto a su
             # etiqueta. Del template se conserva la única celda con relleno
             # además de las de riesgo: la del título, en #1C1C1C sobre blanco.
-            anchor = (annex_anchor(self.TOOL_KEY, idx)
-                      if idx in self.annex_entries() else "")
+            anchor = finding_anchor(self.TOOL_KEY, idx)
             rows = [[
                 Paragraph(f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
                           self.styles["SMCellHead"]),
@@ -1597,7 +1540,6 @@ class SMReportBase:
         elements.extend(self.cvss_section())
         elements.extend(self.findings_table_section())
         elements.extend(self.findings_detail_section())
-        elements.extend(self.annex_section())
         return elements
 
     def build(self):
@@ -1653,13 +1595,16 @@ def standard_cli(generator_class, description):
     parser.add_argument("--build", default="0", help="BUILD_NUMBER de Jenkins")
     parser.add_argument("--commit", default="", help="SHA del commit analizado")
     parser.add_argument("--repo-url", default="", help="URL del repositorio")
+    parser.add_argument("--details-base-url", default="",
+                        help="URL absoluta de la carpeta que publica el HTML de "
+                             "detalle. Sin ella no se emiten enlaces 'Ver más'.")
     args = parser.parse_args()
 
     generator = generator_class(
         args.json_report, args.output_pdf,
         repo_name=args.repo, branch_name=args.branch,
         build_number=args.build, commit_sha=args.commit,
-        repo_url=args.repo_url,
+        repo_url=args.repo_url, details_base_url=args.details_base_url,
     )
     generator.build()
     return generator

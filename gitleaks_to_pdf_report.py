@@ -225,6 +225,7 @@ if __name__ == "__main__":
     parser.add_argument("--build", default="0")
     parser.add_argument("--commit", default="")
     parser.add_argument("--repo-url", default="")
+    parser.add_argument("--details-base-url", default="")
     parser.add_argument("--workdir", default="",
                         help="Ruta del checkout para clasificar hallazgos activos vs. históricos")
     args = parser.parse_args()
@@ -234,4 +235,5 @@ if __name__ == "__main__":
         repo_name=args.repo, branch_name=args.branch,
         build_number=args.build, commit_sha=args.commit,
         repo_url=args.repo_url, workdir=args.workdir,
+        details_base_url=args.details_base_url,
     ).build()
