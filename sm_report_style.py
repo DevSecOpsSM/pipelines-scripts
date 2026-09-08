@@ -44,7 +44,6 @@ import os
 import re
 from datetime import datetime
 from io import BytesIO
-from urllib.parse import quote
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
@@ -458,85 +457,6 @@ def build_run_code(repo_name: str, build_number: str) -> str:
     return f"CYBER-{abbreviate_repo(repo_name)}-{build}".upper()
 
 
-def details_html_filename(repo_name: str, build_number: str) -> str:
-    """Nombre del HTML de detalle completo, hermano de los PDF."""
-    return (f"{repo_name}_Specific_Details_"
-            f"{build_run_code(repo_name, build_number)}.html")
-
-
-def finding_anchor(tool_key: str, index: int) -> str:
-    """
-    Ancla de un hallazgo dentro del HTML de detalle.
-
-    El índice es la posición del hallazgo en el orden por severidad de su
-    herramienta — el mismo que numera la sección 5 del PDF. Ambos lados lo
-    derivan de `_sorted_findings()`, así que el enlace del PDF y la sección del
-    HTML no pueden desalinearse.
-    """
-    return f"{str(tool_key).upper()}-{index}"
-
-
-def details_url(base_url: str, html_name: str, anchor: str) -> str:
-    """
-    URL del hallazgo dentro del HTML de detalle, en forma ABSOLUTA.
-
-    Tiene que ser absoluta y no hay alternativa. Un URI sin esquema
-    ("archivo.html#ancla") no es una ruta relativa para un navegador: es un
-    nombre de host, y Chrome lo resuelve como http://archivo.html/ devolviendo
-    DNS_PROBE_FINISHED_NXDOMAIN. Se probaron los otros dos mecanismos que el
-    formato PDF ofrece para salir del documento y ninguno sirve:
-
-      · /GoToR (ir a un destino en otro archivo): reportlab lo emite mal —
-        pega el ancla dentro del nombre de archivo y fija /D[0 ...], o sea la
-        página 0 — y PDFium, el visor de Chrome, no navega esas acciones.
-      · Contenido opcional (/OCG + /SetOCGState), que permitiría desplegar y
-        plegar bloques: reportlab no lo soporta en absoluto, y aunque lo
-        hiciera un PDF no re-fluye, así que habría que reservar el espacio del
-        contenido desplegado y no se ahorraría nada.
-
-    Sin `base_url` no se emite enlace alguno: es preferible que el lector no
-    vea "Ver más" a que vea uno que lleva a un error de DNS.
-    """
-    base = str(base_url or "").strip()
-    if not base:
-        return ""
-    if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", base):
-        return ""
-    return f"{base.rstrip('/')}/{quote(html_name)}#{anchor}"
-
-
-def build_run_code(repo_name: str, build_number: str) -> str:
-    """
-    Código de la EJECUCIÓN, sin motor:
-
-        CYBER-{SIGLAS_REPO}-{BUILD_NUMBER}
-
-    Es el que nombra las carpetas y los archivos del artefacto, donde tiene que
-    valer lo mismo para los ocho motores (la carpeta raíz no puede llevar el
-    nombre de uno solo de ellos).
-    """
-    build = re.sub(r"\s+", "", str(build_number or "0"))
-    return f"CYBER-{abbreviate_repo(repo_name)}-{build}".upper()
-
-
-def details_html_filename(repo_name: str, build_number: str) -> str:
-    """Nombre del HTML de detalle completo, hermano de los PDF."""
-    return (f"{repo_name}_Specific_Details_"
-            f"{build_run_code(repo_name, build_number)}.html")
-
-
-def finding_anchor(tool_key: str, index: int) -> str:
-    """
-    Ancla de un hallazgo dentro del HTML de detalle.
-
-    El índice es la posición del hallazgo en el orden por severidad de su
-    herramienta — el mismo que numera la sección 5 del PDF. Ambos lados lo
-    derivan de `_sorted_findings()`, así que el enlace del PDF y la sección del
-    HTML no pueden desalinearse.
-    """
-    return f"{str(tool_key).upper()}-{index}"
-
-
 def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
     """
     Código institucional del DOCUMENTO, siempre en mayúsculas:
@@ -614,7 +534,6 @@ class SMReportBase:
 
     def __init__(self, json_path, pdf_path, repo_name="", branch_name="",
                  build_number="0", commit_sha="", repo_url="",
-                 details_base_url="",
                  logo_filename="Header_Simon.png",
                  watermark_filename="Escudo_Simon_Watermark.png"):
         self.json_path = json_path
@@ -624,9 +543,6 @@ class SMReportBase:
         self.build_number = str(build_number or "0")
         self.commit_sha = commit_sha or ""
         self.repo_url = repo_url or ""
-        # URL absoluta de la carpeta que publica el HTML de detalle. Vacía =
-        # no se emiten enlaces "Ver más" (ver `details_url`).
-        self.details_base_url = details_base_url or ""
 
         script_dir = os.path.dirname(os.path.abspath(__file__))
         self.logo_path = os.path.join(script_dir, logo_filename)
@@ -636,17 +552,6 @@ class SMReportBase:
         self.run_code = build_run_code(self.repo_name, self.build_number)
         self.scan_date = datetime.now()
 
-        # HTML hermano de los PDF, con el contenido íntegro de lo que aquí se
-        # recorta. Viaja en la misma carpeta para poder leerlo sin conexión, y
-        # además se publica en `details_base_url`, que es adonde apuntan los
-        # enlaces "Ver más".
-        self.details_html = details_html_filename(self.repo_name, self.build_number)
-
-        # Ancla del hallazgo que se está maquetando. La fija el propio flujo de
-        # composición para que `cell()` sepa a qué sección del HTML enlazar
-        # cuando le toque recortar un valor; fuera de un hallazgo va vacía y
-        # entonces no se emite ningún enlace.
-        self._current_anchor = ""
         self.total_pages = 0
 
         self.findings = []
@@ -898,27 +803,10 @@ class SMReportBase:
                                    leading=FONT_SIZE_SMALL * 1.25)
         return [Paragraph(f"<b>{esc(l)}</b>", style) for l in labels]
 
-    def ver_mas(self, anchor=None):
-        """
-        Enlace "Ver más" al hallazgo dentro del HTML de detalle.
-
-        Solo se emite donde hubo recorte: es la salida al contenido íntegro, no
-        un adorno. Y solo si hay una URL base absoluta (ver `details_url`): sin
-        ella se recorta igual, pero sin enlace.
-        """
-        anchor = self._current_anchor if anchor is None else anchor
-        if not anchor:
-            return ""
-        url = details_url(self.details_base_url, self.details_html, anchor)
-        if not url:
-            return ""
-        return f' <link href="{url}" color="#0563C1"><u>Ver más</u></link>'
-
     def cell(self, value, mono=False, dense=False, micro=False):
         """
         Celda de tabla. El texto se envuelve y, si supera DETAIL_MAX_CHARS, se
-        recorta terminando en "..." seguido del enlace "Ver más" al HTML de
-        detalle (regla de extensión de campo del módulo).
+        recorta terminando en "..." (regla de extensión de campo del módulo).
         """
         if mono:
             style = self.styles["SMMono"]
@@ -928,11 +816,7 @@ class SMReportBase:
             style = self.styles["SMCellDense"]
         else:
             style = self.styles["SMCell"]
-        texto, recortado = clip_text(value)
-        markup = linkify(texto)
-        if recortado:
-            markup += self.ver_mas()
-        return Paragraph(markup, style)
+        return Paragraph(linkify(clip_text(value)[0]), style)
 
     def sev_cell(self, severity, dense=False):
         sev = self.sev(severity)
@@ -1308,14 +1192,10 @@ class SMReportBase:
         rows = [self._head_cells(columns, dense=True)]
         row_severities = []
 
-        # El orden de esta tabla es el mismo de la sección 5 y el del HTML, así
-        # que la posición sirve de ancla para el "Ver más" de cada fila.
-        for idx, finding in enumerate(findings, start=1):
-            self._current_anchor = finding_anchor(self.TOOL_KEY, idx)
+        for finding in findings:
             rows.append([self._densify(c, sev_column=(i == 0))
                          for i, c in enumerate(row_builder(finding))])
             row_severities.append(self.sev(finding.get("severity")))
-        self._current_anchor = ""
 
         table = Table(rows, colWidths=widths, repeatRows=1)
         style = self._table_style(body_font_size=font_size)
@@ -1382,12 +1262,8 @@ class SMReportBase:
             f"los {DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
             f"commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
             f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}» "
-            + ("seguido de un enlace <b>Ver más</b> que abre ese mismo hallazgo, "
-               "con su contenido íntegro, en el informe HTML de esta ejecución."
-               if details_url(self.details_base_url, self.details_html, "x")
-               else "y su contenido íntegro está en el archivo "
-                    "<b>Specific_Details</b> en formato HTML que acompaña a "
-                    "estos PDF en la misma carpeta."),
+            "y su contenido íntegro queda en el JSON y el SARIF nativos que el "
+            "pipeline archiva junto a estos PDF en esta misma ejecución.",
             self.styles["SMBody"],
         ))
 
@@ -1408,7 +1284,6 @@ class SMReportBase:
             # cada valor ocupa la segunda y la tercera (5,0") junto a su
             # etiqueta. Del template se conserva la única celda con relleno
             # además de las de riesgo: la del título, en #1C1C1C sobre blanco.
-            anchor = finding_anchor(self.TOOL_KEY, idx)
             rows = [[
                 Paragraph(f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
                           self.styles["SMCellHead"]),
@@ -1416,17 +1291,13 @@ class SMReportBase:
                 Paragraph(f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"]),
             ]]
 
-            # El recorte a DETAIL_MAX_CHARS acota la altura de cada fila; lo
-            # recortado gana un "Ver más" hacia su sección del HTML de detalle.
+            # El recorte a DETAIL_MAX_CHARS acota la altura de cada fila.
             for label, value, mono in self.finding_detail_blocks(finding):
                 texto, recortado = clip_text(value)
                 etiqueta = partial_label(label) if recortado else label
-                markup = linkify(texto)
-                if recortado:
-                    markup += self.ver_mas(anchor)
                 rows.append([
                     Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCell"]),
-                    Paragraph(markup,
+                    Paragraph(linkify(texto),
                               self.styles["SMMono" if mono else "SMCell"]),
                     "",
                 ])
@@ -1595,16 +1466,13 @@ def standard_cli(generator_class, description):
     parser.add_argument("--build", default="0", help="BUILD_NUMBER de Jenkins")
     parser.add_argument("--commit", default="", help="SHA del commit analizado")
     parser.add_argument("--repo-url", default="", help="URL del repositorio")
-    parser.add_argument("--details-base-url", default="",
-                        help="URL absoluta de la carpeta que publica el HTML de "
-                             "detalle. Sin ella no se emiten enlaces 'Ver más'.")
     args = parser.parse_args()
 
     generator = generator_class(
         args.json_report, args.output_pdf,
         repo_name=args.repo, branch_name=args.branch,
         build_number=args.build, commit_sha=args.commit,
-        repo_url=args.repo_url, details_base_url=args.details_base_url,
+        repo_url=args.repo_url,
     )
     generator.build()
     return generator

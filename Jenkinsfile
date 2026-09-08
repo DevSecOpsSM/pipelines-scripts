@@ -36,18 +36,6 @@ pipeline {
                             'el análisis anterior y su Compute Engine pasa de 5 segundos a ' +
                             'varios minutos por corrida. Community Build no soporta análisis ' +
                             'por rama, así que no hay una tercera opción.')
-        string(name: 'DETAILS_BASE_URL',
-               defaultValue: '',
-               description: 'URL absoluta de la carpeta donde queda publicado el ' +
-                            'HTML de detalle. Es el destino de los enlaces "Ver más" ' +
-                            'de los PDF, y TIENE que ser absoluta: un enlace relativo ' +
-                            'dentro de un PDF no es una ruta para el navegador sino un ' +
-                            'nombre de host, y Chrome responde DNS_PROBE_FINISHED_' +
-                            'NXDOMAIN. Vacío = se deriva de BUILD_URL y los enlaces ' +
-                            'apuntan al artefacto de esta ejecución en Jenkins. ' +
-                            'Apúntalo a un destino permanente (S3, SharePoint, un ' +
-                            'servidor interno) si quieres que los enlaces sobrevivan ' +
-                            'a la rotación de builds.')
         string(name: 'SONAR_SCANNER_TOOL',
                defaultValue: 'SonarQube Scanner 8.1.0.6389',
                description: 'Nombre del SonarScanner declarado en la configuración global de ' +
@@ -197,35 +185,8 @@ pipeline {
                     env.REPORT_DIR =
                         "${env.REPO_NAME}_Cybersecurity_Reports_${env.DOC_CODE}"
 
-                    // ── Destino de los enlaces "Ver más" ────────────────────
-                    // Por defecto, el artefacto de ESTA ejecución en Jenkins.
-                    // Ojo con dos cosas al usar el valor por defecto:
-                    //   · buildDiscarder conserva 30 ejecuciones; cuando esta se
-                    //     rote, los enlaces de sus PDF dejan de resolver.
-                    //   · Jenkins sirve los artefactos con una Content-Security-
-                    //     Policy restrictiva que bloquea el CSS embebido, así que
-                    //     el HTML puede verse sin estilos hasta que se relaje
-                    //     hudson.model.DirectoryBrowserSupport.CSP.
-                    // Para evidencia que deba durar, apunta DETAILS_BASE_URL a un
-                    // destino permanente.
-                    if (params.DETAILS_BASE_URL?.trim()) {
-                        env.DETAILS_BASE_URL = params.DETAILS_BASE_URL.trim()
-                    } else if (env.BUILD_URL) {
-                        env.DETAILS_BASE_URL =
-                            "${env.BUILD_URL}artifact/${env.REPORT_DIR}/" +
-                            "${env.REPO_NAME}_Reports_${env.DOC_CODE}"
-                    } else {
-                        // Sin URL base no se emite ningún "Ver más": es preferible
-                        // no ofrecer el enlace a ofrecer uno que no resuelve.
-                        env.DETAILS_BASE_URL = ''
-                        echo 'ADVERTENCIA: sin BUILD_URL ni DETAILS_BASE_URL. Los ' +
-                             'PDF saldrán sin enlaces "Ver más"; el contenido ' +
-                             'completo seguirá en el HTML de la misma carpeta.'
-                    }
-
                     echo "Código      : ${env.DOC_CODE}"
                     echo "Reportes    : ${env.REPORT_DIR}"
-                    echo "Detalle     : ${env.DETAILS_BASE_URL ?: '(sin enlaces)'}"
                 }
 
                 // Estructura de salida completa
@@ -1001,7 +962,7 @@ docker_scan() {
                                 --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
                                 --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
                                 --repo-url "${REPO_URL}" \
-                                --details-base-url "${DETAILS_BASE_URL}"
+   
                         else
                             python3 sonarqube_to_pdf_report.py \
                                 --mode file \
@@ -1010,7 +971,7 @@ docker_scan() {
                                 --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
                                 --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
                                 --repo-url "${REPO_URL}" \
-                                --details-base-url "${DETAILS_BASE_URL}"
+   
                         fi
                         exit 0
                     '''
@@ -1049,16 +1010,14 @@ docker_scan() {
         }
 
         // ═══════════════════════════════════════════════════════════════════
-        // 12 · REPORTES PDF (uno por motor) + HTML DE DETALLE
+        // 12 · REPORTES PDF (uno por motor)
         //
-        // No se genera reporte consolidado: el veredicto agregado ya lo emite
-        // el Quality Gate de la etapa anterior, en el log y en su JSON.
-        //
-        // Junto a los ocho PDF se deja {REPO}_Specific_Details_{CODE}.html, con
-        // el contenido íntegro de los campos que el PDF recorta a 300
-        // caracteres. Van en la MISMA carpeta a propósito: los enlaces "Ver
-        // más" de los PDF son relativos, así que quien se descargue solo
-        // {REPO}_Reports_{CODE}/ conserva la navegación entre ambos.
+        // La entrega son ocho PDF y nada más. No hay reporte consolidado — el
+        // veredicto agregado lo emite el Quality Gate de la etapa anterior, en
+        // el log y en su JSON — ni documento de detalle: los campos que superan
+        // los 300 caracteres se recortan en el PDF y su contenido íntegro queda
+        // en el JSON y el SARIF nativos de cada motor, que se archivan en esta
+        // misma ejecución.
         // ═══════════════════════════════════════════════════════════════════
         stage('Generación de reportes PDF') {
             steps {
@@ -1072,8 +1031,7 @@ docker_scan() {
                             --build "${BUILD_NUMBER}" \
                             --commit "${COMMIT_SHA}" \
                             --repo-url "${REPO_URL}" \
-                            --workdir "${SRC_DIR}" \
-                            --details-base-url "${DETAILS_BASE_URL}"
+                            --workdir "${SRC_DIR}"
                     '''
                 }
             }
