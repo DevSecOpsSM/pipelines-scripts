@@ -43,6 +43,7 @@ import html
 import os
 import re
 from datetime import datetime
+from io import BytesIO
 from urllib.parse import quote
 
 from reportlab.lib import colors
@@ -50,7 +51,6 @@ from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
-from reportlab.pdfgen import canvas
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.pdfmetrics import registerFontFamily
 from reportlab.pdfbase.ttfonts import TTFont
@@ -280,6 +280,35 @@ DETAIL_MAX_CHARS = 300
 ELLIPSIS = "..."
 
 
+# Tamaño de bloque al trocear texto para el anexo. El corte se hace SIEMPRE en
+# frontera de línea o de espacio: no parte palabras ni pierde un solo carácter.
+# Un `Paragraph` único de decenas de miles de caracteres se compone, pero es
+# lento y difícil de paginar bien; troceado fluye igual y sale mucho más rápido.
+CHUNK_SIZE = 2500
+
+
+def split_long_text(value, chunk_size=CHUNK_SIZE):
+    """Trocea texto extenso SIN perder contenido: la concatenación es exacta."""
+    text = str(value or "")
+    if len(text) <= chunk_size:
+        return [text] if text else []
+
+    chunks = []
+    remaining = text
+    while len(remaining) > chunk_size:
+        window = remaining[:chunk_size]
+        cut = window.rfind("\n")
+        if cut < chunk_size // 2:
+            cut = window.rfind(" ")
+        if cut < chunk_size // 2:
+            cut = chunk_size
+        chunks.append(remaining[:cut])
+        remaining = remaining[cut:]
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
 def clip_text(value, limit=DETAIL_MAX_CHARS):
     """
     Recorta un valor a `limit` caracteres marcando el corte con "...".
@@ -476,6 +505,24 @@ def finding_anchor(tool_key: str, index: int) -> str:
     return f"{str(tool_key).upper()}-{index}"
 
 
+def annex_anchor(tool_key: str, index: int) -> str:
+    """
+    Destino del "Ver más" DENTRO del propio PDF (sección 6, el anexo).
+
+    Por qué el enlace no sale del PDF: un URI sin esquema ("archivo.html#x")
+    no es una ruta relativa para un navegador, es un nombre de host. Chrome lo
+    resuelve como http://archivo.html/ y responde DNS_PROBE_FINISHED_NXDOMAIN.
+    Acrobat sí lo resolvería contra la carpeta del documento, pero el
+    comportamiento depende del visor y del origen (artefacto de Jenkins, disco
+    local, Drive), así que no hay forma de hacerlo universal.
+
+    Un salto interno, en cambio, se resuelve al construir el PDF y lo soportan
+    todos los visores. Funciona igual descargado, dentro de un ZIP, servido por
+    Jenkins o previsualizado en Drive, y sin conexión.
+    """
+    return f"ANEXO-{str(tool_key).upper()}-{index}"
+
+
 def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
     """
     Código institucional del DOCUMENTO, siempre en mayúsculas:
@@ -496,38 +543,16 @@ def build_doc_code(repo_name: str, tool: str, build_number: str) -> str:
 # CANVAS CON NUMERACIÓN "PÁGINA X DE N"
 # ════════════════════════════════════════════════════════════════════════════
 
-class NumberedCanvas(canvas.Canvas):
-    """
-    Canvas de dos pasadas para poder escribir "Página X de N" en el pie.
-
-    reportlab no conoce el total de páginas mientras las va componiendo, así que
-    esta subclase acumula el estado de cada página y, al guardar el documento,
-    las vuelve a emitir ya con el total conocido — el mismo formato de pie que
-    usa el template corporativo.
-    """
-
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._saved_states = []
-
-    def showPage(self):
-        self._saved_states.append(dict(self.__dict__))
-        self._startPage()
-
-    def save(self):
-        total = len(self._saved_states)
-        for state in self._saved_states:
-            self.__dict__.update(state)
-            self._sm_total_pages = total
-            self._sm_redraw_furniture(total)
-            super().showPage()
-        super().save()
-
-    def _sm_redraw_furniture(self, total):
-        """Repinta el pie de esta página incorporando el total de páginas."""
-        painter = getattr(self, "_sm_footer_painter", None)
-        if painter:
-            painter(self, total)
+# El pie del template dice "Página X de N", y reportlab no conoce N mientras
+# compone. Aquí NO se usa el truco habitual de acumular el estado de cada página
+# y reemitirlas al guardar: ese canvas nunca llega a cerrar una página durante la
+# composición, así que TODOS los destinos con nombre quedan ligados a la página
+# 1 — y con ellos los "Ver más" del anexo, que saltaban a la portada.
+#
+# En su lugar se construye el documento dos veces con el canvas normal: la
+# primera solo para contar páginas y la segunda ya con el total en el pie. El
+# contenido es determinista (la fecha se fija al instanciar), así que ambas
+# pasadas paginan idéntico y los enlaces internos se resuelven bien.
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -603,6 +628,8 @@ class SMReportBase:
         # cuando le toque recortar un valor; fuera de un hallazgo va vacía y
         # entonces no se emite ningún enlace.
         self._current_anchor = ""
+        self._annex_cache = None
+        self.total_pages = 0
 
         self.findings = []
         self.raw = None
@@ -767,9 +794,7 @@ class SMReportBase:
         right = width - PAGE_MARGIN_RIGHT
         header_top = height - HEADER_DIST
 
-        # El pie se pinta en la segunda pasada de NumberedCanvas, cuando ya se
-        # conoce el total de páginas. Aquí solo se registra quién lo hará.
-        canvas._sm_footer_painter = self._draw_footer
+        self._draw_footer(canvas)
 
         # ── Logo de encabezado ──────────────────────────────────────────────
         # Va en TODAS las páginas, portada incluida: así es en el template.
@@ -809,14 +834,18 @@ class SMReportBase:
 
         canvas.restoreState()
 
-    def _draw_footer(self, canv, total_pages):
+    def _draw_footer(self, canv):
+        """
+        "Confidencial · Página X de N". En la pasada de conteo `total_pages`
+        vale 0 y ese PDF se descarta; la pasada definitiva ya lleva el total.
+        """
         width, _ = letter
         canv.saveState()
         canv.setFont(FONT_REGULAR, FONT_SIZE_HEADER)
         canv.setFillColor(TEXT_BODY)
         canv.drawCentredString(
             width / 2.0, FOOTER_DIST - 8,
-            f"Confidencial · Página {canv.getPageNumber()} de {total_pages}",
+            f"Confidencial · Página {canv.getPageNumber()} de {self.total_pages}",
         )
         canv.restoreState()
 
@@ -853,17 +882,15 @@ class SMReportBase:
 
     def ver_mas(self, anchor=None):
         """
-        Enlace "Ver más" a la sección del hallazgo en el HTML de detalle.
+        Enlace "Ver más" al anexo de este mismo PDF (ver `annex_anchor`).
 
         Solo se emite donde hubo recorte: es la salida al contenido íntegro, no
-        un adorno. La ruta es relativa al propio PDF, de modo que la carpeta
-        {REPO}_Reports_{CODE}/ funciona descargada tal cual, sin servidor.
+        un adorno.
         """
         anchor = self._current_anchor if anchor is None else anchor
         if not anchor:
             return ""
-        href = f"{quote(self.details_html)}#{anchor}"
-        return f' <link href="{href}" color="#0563C1"><u>Ver más</u></link>'
+        return f' <link href="#{anchor}" color="#0563C1"><u>Ver más</u></link>'
 
     def cell(self, value, mono=False, dense=False, micro=False):
         """
@@ -971,6 +998,7 @@ class SMReportBase:
             "3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
             f"4. Hallazgos consolidados ({self.TOOL_NAME})",
             "5. Detalle completo de hallazgos",
+            "6. Anexo — contenido completo de los campos recortados",
         ]
 
     def toc(self):
@@ -1261,8 +1289,12 @@ class SMReportBase:
 
         # El orden de esta tabla es el mismo de la sección 5 y el del HTML, así
         # que la posición sirve de ancla para el "Ver más" de cada fila.
+        entries = self.annex_entries()
         for idx, finding in enumerate(findings, start=1):
-            self._current_anchor = finding_anchor(self.TOOL_KEY, idx)
+            # Sin bloque en el anexo no hay a dónde enlazar: la celda se recorta
+            # igual, pero sin "Ver más". Nunca se emite un enlace roto.
+            self._current_anchor = (annex_anchor(self.TOOL_KEY, idx)
+                                    if idx in entries else "")
             rows.append([self._densify(c, sev_column=(i == 0))
                          for i, c in enumerate(row_builder(finding))])
             row_severities.append(self.sev(finding.get("severity")))
@@ -1314,6 +1346,80 @@ class SMReportBase:
                 blocks.append((label, value, mono))
         return blocks
 
+    def annex_entries(self):
+        """
+        Campos que hubo que recortar, por hallazgo: {índice: [(etiqueta, valor,
+        mono), ...]}. Es lo que va al anexo y lo que decide qué hallazgos
+        reciben un "Ver más". Se calcula una sola vez y se reutiliza.
+        """
+        if getattr(self, "_annex_cache", None) is None:
+            cache = {}
+            for idx, finding in enumerate(self._sorted_findings(), start=1):
+                recortados = [
+                    (label, value, mono)
+                    for label, value, mono in self.finding_detail_blocks(finding)
+                    if len(str(value or "")) > DETAIL_MAX_CHARS
+                ]
+                if recortados:
+                    cache[idx] = recortados
+            self._annex_cache = cache
+        return self._annex_cache
+
+    def annex_section(self):
+        """
+        6. Anexo — el contenido íntegro de todo lo que las tablas recortaron.
+
+        Va fuera de la retícula, como párrafos sueltos, que es lo único que
+        pagina sin límite en reportlab: una celda más alta que la página aborta
+        la generación del PDF, y por eso el cuerpo del informe recorta.
+        """
+        entries = self.annex_entries()
+        if not entries:
+            return []
+
+        total_campos = sum(len(v) for v in entries.values())
+        el = [
+            CondPageBreak(SECTION_MIN_SPACE),
+            Paragraph("6. Anexo — contenido completo de los campos recortados",
+                      self.styles["SMH1"]),
+            Paragraph(
+                f"Se reproducen íntegros los <b>{total_campos}</b> campos que las "
+                f"secciones anteriores presentaron recortados, correspondientes a "
+                f"<b>{len(entries)}</b> hallazgo(s). Cada enlace <b>Ver más</b> del "
+                f"documento lleva directamente al bloque de su hallazgo. La "
+                f"numeración es la misma de la sección 5.",
+                self.styles["SMBody"],
+            ),
+        ]
+
+        ordenados = self._sorted_findings()
+        for idx in sorted(entries):
+            finding = ordenados[idx - 1]
+            titulo = finding.get("rule") or finding.get("title") or "Hallazgo"
+            # El <a name=.../> es el destino al que saltan los "Ver más".
+            el.append(Paragraph(
+                f'<a name="{annex_anchor(self.TOOL_KEY, idx)}"/>'
+                f'6.{idx} Hallazgo {idx} — {esc(clip_text(titulo)[0])}',
+                self.styles["SMH2"],
+            ))
+            ubicacion = finding.get("location") or finding.get("file")
+            if ubicacion:
+                el.append(Paragraph(
+                    f"<b>Ubicación:</b> {esc(clip_text(ubicacion)[0])}",
+                    self.styles["SMBody"],
+                ))
+
+            for label, value, mono in entries[idx]:
+                el.append(Paragraph(esc(label), self.styles["SMH3"]))
+                estilo = self.styles["SMMono"] if mono else self.styles["SMBody"]
+                for chunk in split_long_text(value):
+                    # Los saltos de línea sí se respetan aquí: en un fragmento
+                    # de código o un flujo de ejecución son parte del dato.
+                    el.append(Paragraph(
+                        esc(chunk).replace("\n", "<br/>"), estilo))
+
+        return el
+
     def findings_detail_section(self):
         el = [
             CondPageBreak(SECTION_MIN_SPACE),
@@ -1333,9 +1439,11 @@ class SMReportBase:
             f"los {DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
             f"commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
             f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}» "
-            "seguido de un enlace <b>Ver más</b>. Ese enlace abre este mismo hallazgo, "
-            "con su contenido íntegro, en el archivo <b>Specific_Details</b> en formato "
-            "HTML que acompaña a estos PDF dentro de la misma carpeta.",
+            "seguido de un enlace <b>Ver más</b> que salta al anexo de la sección 6 "
+            "de este mismo documento, donde ese campo figura completo. El mismo "
+            "contenido, junto al de los otros siete motores, está también en el "
+            "archivo <b>Specific_Details</b> en formato HTML que acompaña a estos "
+            "PDF en la misma carpeta.",
             self.styles["SMBody"],
         ))
 
@@ -1356,7 +1464,8 @@ class SMReportBase:
             # cada valor ocupa la segunda y la tercera (5,0") junto a su
             # etiqueta. Del template se conserva la única celda con relleno
             # además de las de riesgo: la del título, en #1C1C1C sobre blanco.
-            anchor = finding_anchor(self.TOOL_KEY, idx)
+            anchor = (annex_anchor(self.TOOL_KEY, idx)
+                      if idx in self.annex_entries() else "")
             rows = [[
                 Paragraph(f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
                           self.styles["SMCellHead"]),
@@ -1464,15 +1573,10 @@ class SMReportBase:
             self.load_error = f"JSON inválido ({exc})"
             return None
 
-    def build(self):
-        try:
-            self.run_load()
-        except Exception as exc:
-            self.load_error = self.load_error or f"error de parseo ({exc})"
-            self.findings = []
-
-        doc = SimpleDocTemplate(
-            self.pdf_path,
+    def _document(self, destino):
+        """Plantilla de documento — idéntica en las dos pasadas."""
+        return SimpleDocTemplate(
+            destino,
             pagesize=letter,
             topMargin=PAGE_MARGIN_TOP, bottomMargin=PAGE_MARGIN_BOTTOM,
             leftMargin=PAGE_MARGIN_LEFT, rightMargin=PAGE_MARGIN_RIGHT,
@@ -1481,6 +1585,11 @@ class SMReportBase:
             subject=self.doc_code,
         )
 
+    def _compose(self):
+        """
+        Arma la lista de flowables. Se llama una vez por pasada porque platypus
+        consume la lista que recibe; el contenido es idéntico entre llamadas.
+        """
         elements = []
         elements.extend(self.cover())
         elements.extend(self.executive_summary())
@@ -1488,13 +1597,30 @@ class SMReportBase:
         elements.extend(self.cvss_section())
         elements.extend(self.findings_table_section())
         elements.extend(self.findings_detail_section())
+        elements.extend(self.annex_section())
+        return elements
 
-        doc.build(
-            elements,
-            onFirstPage=self._draw_page_furniture,
-            onLaterPages=self._draw_page_furniture,
-            canvasmaker=NumberedCanvas,
-        )
+    def build(self):
+        try:
+            self.run_load()
+        except Exception as exc:
+            self.load_error = self.load_error or f"error de parseo ({exc})"
+            self.findings = []
+
+        # Pasada 1: se compone contra un buffer descartable, solo para saber
+        # cuántas páginas salen. Pasada 2: la definitiva, ya con ese total en el
+        # pie. Ver la nota del canvas sobre por qué no se reemiten páginas.
+        self.total_pages = 0
+        conteo = self._document(BytesIO())
+        conteo.build(self._compose(),
+                     onFirstPage=self._draw_page_furniture,
+                     onLaterPages=self._draw_page_furniture)
+
+        self.total_pages = conteo.page
+        final = self._document(self.pdf_path)
+        final.build(self._compose(),
+                    onFirstPage=self._draw_page_furniture,
+                    onLaterPages=self._draw_page_furniture)
 
         counts = self.severity_counts()
         print(f"[{self.TOOL_NAME}] PDF generado: {self.pdf_path}")

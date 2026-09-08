@@ -272,9 +272,10 @@ class DetailsHtml:
   {cuerpo}
 </table>
 <p>Este documento acompaña a los ocho PDF de esta misma ejecución. Los PDF
-recortan a 300 caracteres los campos más extensos para no romper su
-maquetación; aquí está ese contenido completo. Cada enlace <b>Ver más</b> de un
-PDF abre la sección correspondiente de este archivo.</p>
+recortan a 300 caracteres los campos más extensos para no romper su maquetación
+y reproducen el contenido completo en su propio anexo (sección 6), adonde lleva
+cada enlace <b>Ver más</b>. Aquí está ese mismo contenido, pero de los ocho
+motores a la vez y en un formato que se puede buscar, copiar y procesar.</p>
 """
 
     def _indice(self):
