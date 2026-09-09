@@ -1284,11 +1284,15 @@ class SMReportBase:
             # cada valor ocupa la segunda y la tercera (5,0") junto a su
             # etiqueta. Del template se conserva la única celda con relleno
             # además de las de riesgo: la del título, en #1C1C1C sobre blanco.
+            # La casilla de criticidad se pinta con `sev_cell`, la misma que usan
+            # las tablas de las secciones 2 y 3: el color de letra de cada nivel
+            # tiene que ser el mismo en todo el documento, no negro aquí y de
+            # color allá.
             rows = [[
                 Paragraph(f'<b>{idx}. {esc(clip_text(title)[0])}</b>',
                           self.styles["SMCellHead"]),
                 "",
-                Paragraph(f'<b>{SEV_LABEL_ES[sev]}</b>', self.styles["SMCell"]),
+                self.sev_cell(finding.get("severity")),
             ]]
 
             # El recorte a DETAIL_MAX_CHARS acota la altura de cada fila.
