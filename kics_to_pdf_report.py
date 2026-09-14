@@ -103,8 +103,11 @@ class KICSReport(SMReportBase):
             if finding.get(key):
                 blocks.append((label, finding[key], mono))
         # Se resuelve al maquetar la ficha y no en load(): ver sm_references.
-        blocks.append(("Referencias",
-                       Refs([kics_reference(finding.get("query_id"))]), False))
+        # El nombre y la plataforma hacen falta para las variantes "(v2)" de
+        # OpenAPI, cuyo ID no tiene página propia en la documentación.
+        blocks.append(("Referencias", Refs([kics_reference(
+            finding.get("query_id"), finding.get("rule"), finding.get("platform"),
+        )]), False))
         return blocks
 
 

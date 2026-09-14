@@ -893,8 +893,60 @@ docker_scan() {
                         # entero ("Validation of project failed"). Para no pisar los
                         # resultados que Actions publica desde la rama de corrección,
                         # el double check escribe en su propio projectKey.
-                        rm -f "${WORKSPACE}/.sonar_scan_ok"
+                        # ── Estado del servidor antes de escanear ──────────────────
+                        # El build #29 perdió los tres intentos con el mismo error
+                        # ("GET /api/server/version failed with HTTP 404"): algo
+                        # respondía en el puerto, pero no un SonarQube operativo, y
+                        # el log solo decía "el intento no se completó". Ese endpoint
+                        # sigue existiendo en la versión más reciente de SonarQube; lo
+                        # que lo hace desaparecer es que el servidor no esté en modo
+                        # normal, típicamente tras una actualización pendiente de migrar
+                        # la base de datos. api/system/status responde en TODOS los
+                        # modos y dice exactamente cuál es.
+                        rm -f "${WORKSPACE}/.sonar_scan_ok" "${WORKSPACE}/.sonar_server_status"
+                        SQ_STATUS=""
+                        SQ_DEADLINE=$(( $(date +%s) + SONAR_WAIT_SECONDS ))
+                        while :; do
+                            SQ_STATUS=$(curl -s --max-time 20 "${SONAR_HOST_URL_LOCAL}/api/system/status" \
+                                | "${WORKSPACE}/tools/jq" -r '.status // empty' 2>/dev/null)
+                            case "$SQ_STATUS" in
+                                STARTING|RESTARTING|DB_MIGRATION_RUNNING)
+                                    if [ "$(date +%s)" -lt "$SQ_DEADLINE" ]; then
+                                        echo "SonarQube en estado ${SQ_STATUS}: se espera 15 s..."
+                                        sleep 15
+                                        continue
+                                    fi
+                                    ;;
+                            esac
+                            break
+                        done
+                        echo "Estado del servidor SonarQube: ${SQ_STATUS:-SIN RESPUESTA VALIDA}"
+                        echo "${SQ_STATUS:-SIN_RESPUESTA}" > "${WORKSPACE}/.sonar_server_status"
+
+                        case "$SQ_STATUS" in
+                            UP)
+                                ;;
+                            DB_MIGRATION_NEEDED)
+                                echo "ERROR: SonarQube se actualizó y espera la migración de su base de datos."
+                                echo "       Hasta completarla solo expone las APIs de mantenimiento, y el"
+                                echo "       scanner recibe 404. Solución: abrir http://<host>:9090/setup e"
+                                echo "       iniciar la actualización. No se escaneará en esta corrida."
+                                ;;
+                            "")
+                                echo "ERROR: ${SONAR_HOST_URL_LOCAL}/api/system/status no devolvió el estado"
+                                echo "       de un SonarQube. Revisar que el contenedor sonarqube esté arriba"
+                                echo "       y que esa URL apunte a él. No se escaneará en esta corrida."
+                                ;;
+                            *)
+                                echo "ERROR: SonarQube no está operativo (estado ${SQ_STATUS})."
+                                echo "       No se escaneará en esta corrida."
+                                ;;
+                        esac
+
                         INTENTO=1
+                        # Con el servidor fuera de servicio los reintentos no sirven:
+                        # fallarían igual, tres veces, con veinte segundos entre cada una.
+                        [ "$SQ_STATUS" = "UP" ] || INTENTO=4
                         while [ "$INTENTO" -le 3 ]; do
                             echo "── SonarQube: intento ${INTENTO} de 3 ──"
                             rm -rf .scannerwork
@@ -922,7 +974,7 @@ docker_scan() {
                             [ "$INTENTO" -le 3 ] && sleep 20
                         done
 
-                        if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ]; then
+                        if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ] && [ "$SQ_STATUS" = "UP" ]; then
                             echo "ERROR: el escaneo de SonarQube no se completó tras 3 intentos."
                         fi
                         exit 0
@@ -980,9 +1032,17 @@ docker_scan() {
                         if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ]; then
                             echo "SonarQube: sin análisis válido en esta corrida."
                             echo "Se OMITE la descarga para no reportar datos de un análisis anterior."
+                            # El motivo distingue un servidor caído o a medio actualizar
+                            # de un análisis que el Compute Engine no llegó a procesar.
+                            SQ_SERVER=$(cat "${WORKSPACE}/.sonar_server_status" 2>/dev/null)
+                            if [ -n "$SQ_SERVER" ] && [ "$SQ_SERVER" != "UP" ]; then
+                                MOTIVO="el servidor SonarQube no estaba operativo, estado: ${SQ_SERVER}"
+                            else
+                                MOTIVO="estado del Compute Engine: ${CE_STATUS}"
+                            fi
                             printf '%s%s%s' \
-                                '{"projectKey":"","sonarUrl":"","measures":{},"issues":[],"hotspots":[],"qualityGate":{},"scanError":"El analisis de SonarQube no se completo en esta ejecucion (estado del Compute Engine: ' \
-                                "${CE_STATUS}" \
+                                '{"projectKey":"","sonarUrl":"","measures":{},"issues":[],"hotspots":[],"qualityGate":{},"scanError":"El analisis de SonarQube no se completo en esta ejecucion (' \
+                                "${MOTIVO}" \
                                 '). No hay datos atribuibles a este commit; la ausencia de hallazgos NO significa que el codigo este limpio."}' \
                                 > "${OUT}/${REPO_NAME}_SonarQube_Report_${DOC_CODE}.json"
                         fi
@@ -998,8 +1058,7 @@ docker_scan() {
                                 --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports_${DOC_CODE}/${REPO_NAME}_SonarQube_Quality_Analysis_${DOC_CODE}.pdf" \
                                 --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
                                 --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
-                                --repo-url "${REPO_URL}" \
-   
+                                --repo-url "${REPO_URL}"
                         else
                             python3 sonarqube_to_pdf_report.py \
                                 --mode file \
@@ -1007,8 +1066,7 @@ docker_scan() {
                                 --pdf-out "${WORKSPACE}/${REPORT_DIR}/${REPO_NAME}_Reports_${DOC_CODE}/${REPO_NAME}_SonarQube_Quality_Analysis_${DOC_CODE}.pdf" \
                                 --repo "${REPO_NAME}" --branch "${BRANCH_NAME}" \
                                 --build "${BUILD_NUMBER}" --commit "${COMMIT_SHA}" \
-                                --repo-url "${REPO_URL}" \
-   
+                                --repo-url "${REPO_URL}"
                         fi
                         exit 0
                     '''

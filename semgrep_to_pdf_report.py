@@ -70,9 +70,15 @@ class SemgrepReport(SMReportBase):
             # Solo URLs. "semgrep.dev" es un diccionario de metadatos de la regla
             # ({'rule': {'origin': ..., 'url': ...}}) que antes se volcaba entero
             # como texto; de él solo interesa la URL que lleva dentro.
+            #
+            # "shortlink" se descarta: sg.run/XXXX es una redirección a la misma
+            # página de la regla que ya enlaza "source" (semgrep.dev/r/<regla>,
+            # solo le añade ?utm_source=sg.run). Como texto son URLs distintas y
+            # la deduplicación no las unía, así que cada hallazgo mostraba dos
+            # enlaces que abrían exactamente la misma página.
             references = extract_urls(
                 metadata.get("references"), metadata.get("source"),
-                metadata.get("shortlink"), metadata.get("semgrep.dev"),
+                metadata.get("semgrep.dev"),
             )
 
             self.findings.append({
