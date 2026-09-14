@@ -19,7 +19,7 @@ referencias (que se renderizan como hipervínculos clicables).
 
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, standard_cli
+from sm_report_style import SMReportBase, extract_urls, standard_cli
 
 
 class TrivyReport(SMReportBase):
@@ -32,8 +32,6 @@ class TrivyReport(SMReportBase):
         "de datos de vulnerabilidades (NVD, avisos de distribución y ecosistemas de "
         "lenguaje), además de detectar secretos y configuraciones inseguras."
     )
-
-    SUMMARY_COL_RATIOS = (0.09, 0.17, 0.20, 0.16, 0.38)
 
     # Paridad con sec-containers.yml de GitHub Actions.
     SEVERITY_MAP = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM",
@@ -82,8 +80,8 @@ class TrivyReport(SMReportBase):
                     "cvss": "\n".join(cvss_scores),
                     "published": vuln.get("PublishedDate", ""),
                     "modified": vuln.get("LastModifiedDate", ""),
-                    "primary_url": vuln.get("PrimaryURL", ""),
-                    "references": "\n".join(vuln.get("References", []) or []),
+                    "references": extract_urls(vuln.get("PrimaryURL"),
+                                               vuln.get("References")),
                     "result_type": f"{result_class} · {result_type}".strip(" ·"),
                 })
                 by_type["Vulnerabilidades (CVE)"] += 1
@@ -125,8 +123,8 @@ class TrivyReport(SMReportBase):
                     "description": misc.get("Description", "") or misc.get("Title", ""),
                     "remediation": misc.get("Resolution", ""),
                     "message": misc.get("Message", ""),
-                    "primary_url": misc.get("PrimaryURL", ""),
-                    "references": "\n".join(misc.get("References", []) or []),
+                    "references": extract_urls(misc.get("PrimaryURL"),
+                                               misc.get("References")),
                     "result_type": "Misconfiguración",
                 })
                 by_type["Configuraciones inseguras"] += 1
@@ -138,21 +136,8 @@ class TrivyReport(SMReportBase):
             "Paquetes con mayor número de vulnerabilidades": dict(by_pkg),
         }
 
-    def findings_columns(self):
-        return ["Sev.", "Tipo", "Identificador", "Componente", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("kind", "")),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad", finding.get("severity", ""), False),
             ("Tipo de hallazgo", finding.get("kind", ""), False),
             ("Identificador", finding.get("rule", ""), False),
             ("Objetivo analizado", finding.get("target", ""), True),
@@ -172,8 +157,7 @@ class TrivyReport(SMReportBase):
             ("category", "Categoría", False),
             ("snippet", "Fragmento de código", True),
             ("remediation", "Resolución recomendada", False),
-            ("primary_url", "Referencia principal", False),
-            ("references", "Referencias adicionales", False),
+            ("references", "Referencias", False),
             ("result_type", "Clase de resultado Trivy", False),
         ]:
             if finding.get(key):

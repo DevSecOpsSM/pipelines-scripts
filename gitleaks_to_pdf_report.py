@@ -24,33 +24,15 @@ Particularidad de esta herramienta — hallazgos "fantasma" (ghost):
 
     Ambos casos se reportan. Nunca se descarta un hallazgo por ser histórico.
 
-Los valores de los secretos se muestran redactados (primeros/últimos caracteres)
-para no reimprimir credenciales en claro dentro de un documento distribuible.
+Cada secreto se muestra ÍNTEGRO, tal como aparece en el código o en el commit: es
+lo que permite al equipo saber sin ambigüedad qué credencial rotar. Por eso el
+pipeline ejecuta Gitleaks sin --redact, y este documento es material sensible.
 """
 
 import os
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, standard_cli
-
-
-def redact(value: str) -> str:
-    """
-    Quema el secreto por completo.
-
-    Antes se conservaban los cuatro primeros y los cuatro últimos caracteres
-    para poder identificar la credencial de un vistazo. No se hace más: esos
-    ocho caracteres son material de la credencial y el PDF es un documento
-    distribuible. Del valor solo queda su longitud, que basta para reconocerlo
-    contra el gestor de secretos sin reimprimir nada de él.
-
-    Se aplica igual al hallazgo activo en el árbol de trabajo y al que solo
-    existe en el historial: en ambos casos la credencial está comprometida.
-    """
-    text = str(value or "")
-    if not text:
-        return "No informado"
-    return f"{'·' * 20} ({len(text)} caracteres)"
+from sm_report_style import Full, SMReportBase, standard_cli
 
 
 class GitleaksReport(SMReportBase):
@@ -63,12 +45,6 @@ class GitleaksReport(SMReportBase):
         "privadas y cadenas de conexión versionadas. Cubre tanto el árbol de trabajo "
         "actual como los commits históricos del repositorio."
     )
-
-    # En Gitleaks todo hallazgo es CRÍTICA por definición institucional, así que
-    # la columna de severidad solo necesita el ancho de esa palabra: el resto se
-    # reparte entre ubicación, estado y descripción.
-    SUMMARY_COL_RATIOS = (0.10, 0.19, 0.25, 0.16, 0.30)
-    SEV_COL_RATIO = 0.10
 
     # Paridad con sec-secrets.yml de Actions: todo secreto confirmado es crítico,
     # esté en el árbol de trabajo o únicamente en el historial de commits.
@@ -118,11 +94,6 @@ class GitleaksReport(SMReportBase):
             severity = "CRITICAL"
 
             fingerprint = item.get("Fingerprint", "")
-            references = ""
-            if fingerprint:
-                references = (
-                    f"Huella para excepción en .gitleaksignore: {fingerprint}"
-                )
 
             self.findings.append({
                 "severity": severity,
@@ -131,8 +102,8 @@ class GitleaksReport(SMReportBase):
                 "file": file_path,
                 "line": item.get("StartLine", ""),
                 "description": item.get("Description", "Secreto detectado"),
-                "match": redact(item.get("Match", "")),
-                "secret": redact(item.get("Secret", "")),
+                "match": Full(item.get("Match", "") or ""),
+                "secret": Full(item.get("Secret", "") or ""),
                 "author": item.get("Author", ""),
                 "email": item.get("Email", ""),
                 "commit": item.get("Commit", ""),
@@ -142,7 +113,7 @@ class GitleaksReport(SMReportBase):
                 "tags": ", ".join(item.get("Tags", []) or []),
                 "status": status,
                 "status_note": f"{status} — {status_note}",
-                "references": references,
+                "fingerprint": fingerprint,
             })
 
             by_rule[item.get("RuleID", "desconocida")] += 1
@@ -167,6 +138,12 @@ class GitleaksReport(SMReportBase):
                 f"correspondiente y debe rotarse igualmente."
             )
             extra.append(
+                "<b>Presentación de los secretos:</b> cada valor se muestra íntegro, tal "
+                "como aparece en el código o en el commit, para identificar sin "
+                "ambigüedad la credencial que hay que rotar. Este documento contiene, "
+                "por tanto, credenciales en claro."
+            )
+            extra.append(
                 "<b>Procedimiento de remediación:</b> rotar la credencial en el sistema "
                 "de origen, externalizarla a AWS Secrets Manager o variable de entorno, "
                 "purgar el valor del historial de git (git filter-repo) y conservar "
@@ -174,30 +151,19 @@ class GitleaksReport(SMReportBase):
             )
         return super().executive_summary(extra_paragraphs=extra)
 
-    def findings_columns(self):
-        return ["Sev.", "Regla", "Archivo:Línea", "Estado", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("status", "")),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad", "CRÍTICA", False),
             ("Regla Gitleaks", finding.get("rule", ""), False),
             ("Archivo", finding.get("file", "") or "No aplica", True),
             ("Línea", finding.get("line", ""), False),
             ("Estado en el proyecto", finding.get("status_note", ""), False),
             ("Descripción", finding.get("description", ""), False),
-            ("Valor detectado (redactado)", finding.get("match", ""), True),
         ]
+        # Valor y secreto son Full: se imprimen íntegros, sin el recorte a
+        # DETAIL_MAX_CHARS ni redacción alguna.
         for key, label, mono in [
-            ("secret", "Secreto (redactado)", True),
+            ("match", "Valor detectado", True),
+            ("secret", "Secreto detectado", True),
             ("author", "Autor del commit", False),
             ("email", "Correo del autor", False),
             ("commit", "Commit de origen", True),
@@ -205,7 +171,7 @@ class GitleaksReport(SMReportBase):
             ("message", "Mensaje del commit", False),
             ("entropy", "Entropía", False),
             ("tags", "Etiquetas", False),
-            ("references", "Referencias", True),
+            ("fingerprint", "Huella para .gitleaksignore", True),
         ]:
             if finding.get(key):
                 blocks.append((label, finding[key], mono))

@@ -14,7 +14,7 @@ evidencia de identificación, versiones vulnerables y referencias con hipervínc
 
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, cvss_to_severity, standard_cli
+from sm_report_style import SMReportBase, cvss_to_severity, extract_urls, standard_cli
 
 
 class OWASPReport(SMReportBase):
@@ -27,8 +27,6 @@ class OWASPReport(SMReportBase):
         "contra la National Vulnerability Database (NVD) para reportar CVE conocidos, "
         "con su puntuación CVSS y vectores de ataque asociados."
     )
-
-    SUMMARY_COL_RATIOS = (0.09, 0.16, 0.25, 0.12, 0.38)
 
     def load(self):
         data = self.read_json()
@@ -88,15 +86,13 @@ class OWASPReport(SMReportBase):
                     if cvssv2.get("accessVector"):
                         cvss_detail.append(f"  · accessVector: {cvssv2['accessVector']}")
 
-                references = []
-                for ref in vuln.get("references", []) or []:
-                    url = ref.get("url", "")
-                    name = ref.get("name", "")
-                    source = ref.get("source", "")
-                    if url:
-                        references.append(f"[{source or name}] {url}")
-                    elif name:
-                        references.append(f"[{source}] {name}")
+                # Solo URLs. Los rótulos del aviso ("[NPM Advisory reference: ]")
+                # no llevan a ningún sitio y se imprimían mezclados con los enlaces.
+                # El nombre se revisa también: a veces la URL viene ahí.
+                references = extract_urls([
+                    (ref.get("url", ""), ref.get("name", ""))
+                    for ref in vuln.get("references", []) or []
+                ])
 
                 vulnerable_versions = []
                 for soft in vuln.get("vulnerableSoftware", []) or []:
@@ -118,7 +114,7 @@ class OWASPReport(SMReportBase):
                     "evidence": "\n".join(evidence_parts),
                     "vulnerable_versions": "\n".join(vulnerable_versions),
                     "notes": vuln.get("notes", ""),
-                    "references": "\n".join(references),
+                    "references": references,
                 })
 
                 by_dependency[file_name] += 1
@@ -134,21 +130,8 @@ class OWASPReport(SMReportBase):
             },
         }
 
-    def findings_columns(self):
-        return ["Sev.", "CVE", "Dependencia", "CWE", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("cwe", "")),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad", finding.get("severity", ""), False),
             ("Identificador (CVE)", finding.get("rule", ""), False),
             ("Dependencia afectada", finding.get("file", ""), True),
             ("Ruta del artefacto", finding.get("file_path", ""), True),

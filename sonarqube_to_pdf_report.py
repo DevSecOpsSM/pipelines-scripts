@@ -37,7 +37,8 @@ from collections import defaultdict
 from reportlab.lib.units import inch
 from reportlab.platypus import Paragraph, Spacer, Table
 
-from sm_report_style import SMReportBase, SPACE_AFTER_TABLE, SPACE_BEFORE_TABLE
+from sm_references import sonar_reference
+from sm_report_style import Refs, SMReportBase, SPACE_AFTER_TABLE, SPACE_BEFORE_TABLE
 
 METRIC_KEYS = (
     "bugs,vulnerabilities,code_smells,security_hotspots,coverage,"
@@ -184,8 +185,6 @@ class SonarQubeReport(SMReportBase):
         "instancia corporativa de SonarQube."
     )
 
-    SUMMARY_COL_RATIOS = (0.09, 0.13, 0.26, 0.14, 0.38)
-
     # Paridad con sec-sonarqube.yml de GitHub Actions.
     #
     # Ojo con CRITICAL y MAJOR: la escala de SonarQube no es la institucional.
@@ -277,10 +276,6 @@ class SonarQubeReport(SMReportBase):
                         flows.append(f"{loc_component}:{loc_line} — {msg}")
 
             rule = issue.get("rule", "")
-            rule_url = (
-                f"{self.sonar_url}/coding_rules?open={rule}&rule_key={rule}"
-                if self.sonar_url and rule else ""
-            )
 
             self.findings.append({
                 "severity": issue.get("severity", "INFO"),
@@ -301,7 +296,6 @@ class SonarQubeReport(SMReportBase):
                 "date": issue.get("creationDate", ""),
                 "tags": ", ".join(issue.get("tags", []) or []),
                 "flows": "\n".join(flows),
-                "references": rule_url,
                 "impacts": ", ".join(
                     f"{i.get('softwareQuality', '')}: {i.get('severity', '')}"
                     for i in (issue.get("impacts", []) or [])
@@ -335,10 +329,6 @@ class SonarQubeReport(SMReportBase):
                 "resolution": hotspot.get("resolution", ""),
                 "author": hotspot.get("author", ""),
                 "date": hotspot.get("creationDate", ""),
-                "references": (
-                    f"{self.sonar_url}/security_hotspots?id={self.project_key}"
-                    f"&hotspots={hotspot.get('key', '')}" if self.sonar_url else ""
-                ),
             })
             by_type["Security Hotspot"] += 1
             by_file[file_path] += 1
@@ -406,25 +396,8 @@ class SonarQubeReport(SMReportBase):
                 pass
         return super().executive_summary(extra_paragraphs=extra)
 
-    def findings_columns(self):
-        return ["Sev.", "Tipo", "Archivo:Línea", "Regla", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("kind", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
-        nativa = finding.get("severity", "")
-        if nativa == "HOTSPOT":
-            prob = finding.get("probabilidad") or "no informada"
-            nativa = f"Security Hotspot (probabilidad de explotación: {prob})"
         blocks = [
-            ("Severidad reportada por SonarQube", nativa, False),
             ("Tipo", finding.get("kind", ""), False),
             ("Regla", finding.get("rule", ""), True),
             ("Archivo", finding.get("file", ""), True),
@@ -432,6 +405,7 @@ class SonarQubeReport(SMReportBase):
             ("Descripción", finding.get("description", ""), False),
         ]
         for key, label, mono in [
+            ("probabilidad", "Probabilidad de explotación", False),
             ("category", "Categoría de seguridad", False),
             ("impacts", "Impactos por calidad de software", False),
             ("effort", "Esfuerzo estimado", False),
@@ -441,10 +415,14 @@ class SonarQubeReport(SMReportBase):
             ("date", "Fecha de creación", False),
             ("tags", "Etiquetas", False),
             ("flows", "Flujo de ejecución asociado", True),
-            ("references", "Enlace en SonarQube", False),
         ]:
             if finding.get(key):
                 blocks.append((label, finding[key], mono))
+        # next.sonarqube.com y no la instancia local, a la que los equipos de
+        # desarrollo no tienen acceso. Se resuelve al maquetar: ver sm_references.
+        if finding.get("rule"):
+            blocks.append(("Referencias",
+                           Refs([sonar_reference(finding["rule"])]), False))
         return blocks
 
 

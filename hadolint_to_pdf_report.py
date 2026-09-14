@@ -23,7 +23,7 @@ Homologación de severidad (Hadolint → escala institucional):
 
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, standard_cli
+from sm_report_style import SMReportBase, extract_urls, standard_cli
 
 HADOLINT_WIKI = "https://github.com/hadolint/hadolint/wiki/"
 SHELLCHECK_WIKI = "https://www.shellcheck.net/wiki/"
@@ -50,10 +50,6 @@ class HadolintReport(SMReportBase):
         "root, etiquetas de versión no fijadas, uso indebido de ADD, ausencia de "
         "HEALTHCHECK y errores en los comandos de shell embebidos."
     )
-
-    # La columna de severidad se dimensiona para "INFORMATIVA" — la etiqueta más
-    # larga que produce este motor — en un solo renglón.
-    SUMMARY_COL_RATIOS = (0.14, 0.13, 0.27, 0.46)
 
     # Paridad con sec-containers.yml de GitHub Actions.
     SEVERITY_MAP = {"ERROR": "MEDIUM", "WARNING": "LOW",
@@ -89,7 +85,7 @@ class HadolintReport(SMReportBase):
                 "line": line,
                 "column": column,
                 "description": item.get("message", "Sin descripción"),
-                "references": rule_reference(code),
+                "references": extract_urls(rule_reference(code)),
                 "category": (
                     "ShellCheck (comando de shell)"
                     if str(code).upper().startswith("SC")
@@ -116,12 +112,8 @@ class HadolintReport(SMReportBase):
             )
         return super().executive_summary(extra_paragraphs=extra)
 
-    def findings_columns(self):
-        return ["Sev.", "Regla", "Archivo:Línea", "Descripción"]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad", finding.get("severity", ""), False),
             ("Regla", finding.get("rule", ""), False),
             ("Origen de la regla", finding.get("category", ""), False),
             ("Archivo", finding.get("file", ""), True),
@@ -131,7 +123,7 @@ class HadolintReport(SMReportBase):
             blocks.append(("Columna", finding["column"], False))
         blocks.append(("Descripción", finding.get("description", ""), False))
         if finding.get("references"):
-            blocks.append(("Documentación oficial de la regla", finding["references"], False))
+            blocks.append(("Referencias", finding["references"], False))
         return blocks
 
 

@@ -9,13 +9,15 @@ Uso:
 
 Consume el JSON nativo de KICS y expone la TOTALIDAD de sus campos:
 query_name, severity, category, platform, description, cloud_provider,
-cwe, archivo, línea, valor esperado vs. valor real, y enlaces de documentación.
-Sin truncamiento de contenido.
+cwe, archivo, línea y valor esperado vs. valor real. Cada hallazgo enlaza a la
+página de su consulta en docs.kics.io, que explica el problema y su solución
+(ver sm_references).
 """
 
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, standard_cli
+from sm_references import kics_reference
+from sm_report_style import Refs, SMReportBase, standard_cli
 
 
 class KICSReport(SMReportBase):
@@ -28,8 +30,6 @@ class KICSReport(SMReportBase):
         "Kubernetes, Terraform, CloudFormation, Ansible) contra un catálogo de consultas "
         "de configuración insegura mantenido por Checkmarx."
     )
-
-    SUMMARY_COL_RATIOS = (0.09, 0.24, 0.24, 0.13, 0.30)
 
     # Paridad con sec-containers.yml de GitHub Actions.
     SEVERITY_MAP = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM",
@@ -48,11 +48,6 @@ class KICSReport(SMReportBase):
             severity = query.get("severity", "UNKNOWN")
             category = query.get("category", "Sin categoría")
             platform = query.get("platform", "Desconocida")
-
-            references = []
-            for key in ("query_url", "documentation_url", "help_uri"):
-                if query.get(key):
-                    references.append(query[key])
 
             for file_info in query.get("files", []) or []:
                 expected = file_info.get("expected_value", "")
@@ -78,7 +73,6 @@ class KICSReport(SMReportBase):
                     "cwe": query.get("cwe", ""),
                     "snippet": file_info.get("issue_type", ""),
                     "remediation": remediation,
-                    "references": "\n".join(references),
                     "query_id": query.get("query_id", ""),
                 })
 
@@ -90,21 +84,8 @@ class KICSReport(SMReportBase):
             "Hallazgos por plataforma": dict(by_platform),
         }
 
-    def findings_columns(self):
-        return ["Sev.", "Consulta", "Archivo:Línea", "Plataforma", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("platform", "")),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad", finding.get("severity", ""), False),
             ("Consulta KICS", finding.get("rule", ""), False),
             ("Identificador", finding.get("query_id", ""), True),
             ("Archivo", finding.get("file", ""), True),
@@ -118,10 +99,12 @@ class KICSReport(SMReportBase):
             ("cwe", "CWE", False),
             ("snippet", "Tipo de incidencia", True),
             ("remediation", "Valores esperado / detectado", True),
-            ("references", "Referencias", False),
         ]:
             if finding.get(key):
                 blocks.append((label, finding[key], mono))
+        # Se resuelve al maquetar la ficha y no en load(): ver sm_references.
+        blocks.append(("Referencias",
+                       Refs([kics_reference(finding.get("query_id"))]), False))
         return blocks
 
 

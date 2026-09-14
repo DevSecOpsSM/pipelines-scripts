@@ -22,7 +22,7 @@ Homologación de severidad (Semgrep → escala institucional):
 
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, standard_cli
+from sm_report_style import SMReportBase, extract_urls, standard_cli
 
 
 class SemgrepReport(SMReportBase):
@@ -35,8 +35,6 @@ class SemgrepReport(SMReportBase):
         "de secretos, auditoría de seguridad, gosec y transporte inseguro, con cobertura "
         "multilenguaje (Go, Python, JavaScript/TypeScript, Java, C#, PHP, Ruby y otros)."
     )
-
-    SUMMARY_COL_RATIOS = (0.09, 0.24, 0.24, 0.12, 0.31)
 
     # Paridad con sec-sast.yml de GitHub Actions.
     SEVERITY_MAP = {"ERROR": "HIGH", "WARNING": "MEDIUM", "INFO": "LOW"}
@@ -69,13 +67,13 @@ class SemgrepReport(SMReportBase):
             owasp = _as_text(metadata.get("owasp"))
             cwe = _as_text(metadata.get("cwe"))
 
-            references = []
-            for key in ("references", "source", "shortlink", "semgrep.dev"):
-                value = metadata.get(key)
-                if isinstance(value, list):
-                    references.extend(str(v) for v in value)
-                elif value:
-                    references.append(str(value))
+            # Solo URLs. "semgrep.dev" es un diccionario de metadatos de la regla
+            # ({'rule': {'origin': ..., 'url': ...}}) que antes se volcaba entero
+            # como texto; de él solo interesa la URL que lleva dentro.
+            references = extract_urls(
+                metadata.get("references"), metadata.get("source"),
+                metadata.get("shortlink"), metadata.get("semgrep.dev"),
+            )
 
             self.findings.append({
                 "severity": extra.get("severity", "INFO"),
@@ -96,7 +94,7 @@ class SemgrepReport(SMReportBase):
                 "subcategory": _as_text(metadata.get("subcategory")),
                 "vulnerability_class": _as_text(metadata.get("vulnerability_class")),
                 "fix": extra.get("fix", ""),
-                "references": "\n".join(references),
+                "references": references,
             })
 
             by_rule[check_id.split(".")[-1]] += 1
@@ -126,21 +124,8 @@ class SemgrepReport(SMReportBase):
             "Hallazgos por categoría OWASP": dict(by_owasp),
         }
 
-    def findings_columns(self):
-        return ["Sev.", "Regla", "Archivo:Línea", "CWE", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("rule_short") or finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("cwe", "")),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad", finding.get("severity", ""), False),
             ("Regla (identificador completo)", finding.get("rule", ""), True),
             ("Archivo", finding.get("file", ""), True),
             ("Líneas", finding.get("line", ""), False),

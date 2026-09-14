@@ -12,13 +12,16 @@ Checkov puede emitir el JSON en dos formas según cuántos frameworks encuentre:
     · lista         [{check_type, ...}, {check_type, ...}]
 Ambas se manejan aquí.
 
-Checkov no publica severidad en su edición open source: se deriva del prefijo del
-check y del framework, documentando explícitamente el criterio en el reporte.
+Checkov no publica severidad en su edición open source: todo control fallido se
+homologa como ALTA, igual que en GitHub Actions. Cada hallazgo enlaza al código
+fuente de su check en GitHub, resuelto contra el índice oficial de políticas
+(ver sm_references).
 """
 
 from collections import defaultdict
 
-from sm_report_style import SMReportBase, standard_cli
+from sm_references import checkov_reference
+from sm_report_style import Refs, SMReportBase, standard_cli
 
 # Severidad por defecto de un control fallido sin severidad nativa.
 #
@@ -49,11 +52,6 @@ class CheckovReport(SMReportBase):
         "secretos embebidos contra el catálogo de políticas de Bridgecrew/Prisma Cloud. "
         "Reporta tanto controles fallidos como aprobados."
     )
-
-    # La columna "Control" se dimensiona por el identificador más largo que
-    # emite Checkov: "CKV_DOCKER_10" mide 72,7 pt y sin ese ancho se partía en
-    # dos renglones.
-    SUMMARY_COL_RATIOS = (0.15, 0.20, 0.22, 0.13, 0.30)
 
     def load(self):
         data = self.read_json()
@@ -107,7 +105,6 @@ class CheckovReport(SMReportBase):
                     "description": check.get("check_name", "Sin descripción"),
                     "resource": check.get("resource", ""),
                     "snippet": snippet,
-                    "references": check.get("guideline", ""),
                     "caller_file": check.get("caller_file_path", "") or "",
                     "evaluated_keys": ", ".join(
                         (check.get("check_result", {}) or {}).get("evaluated_keys", []) or []
@@ -154,21 +151,8 @@ class CheckovReport(SMReportBase):
         )
         return super().executive_summary(extra_paragraphs=extra)
 
-    def findings_columns(self):
-        return ["Sev.", "Control", "Archivo:Líneas", "Framework", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("framework", "")),
-            self.cell(finding.get("description", "")),
-        ]
-
     def finding_detail_blocks(self, finding):
         blocks = [
-            ("Severidad (homologada)", finding.get("severity", ""), False),
             ("Identificador del control", finding.get("rule", ""), False),
             ("Descripción del control", finding.get("description", ""), False),
             ("Archivo", finding.get("file", ""), True),
@@ -180,10 +164,12 @@ class CheckovReport(SMReportBase):
             ("evaluated_keys", "Claves evaluadas", True),
             ("caller_file", "Archivo invocante", True),
             ("snippet", "Fragmento de código", True),
-            ("references", "Guía de remediación", False),
         ]:
             if finding.get(key):
                 blocks.append((label, finding[key], mono))
+        # Se resuelve al maquetar la ficha y no en load(): ver sm_references.
+        blocks.append(("Referencias", Refs([checkov_reference(
+            finding.get("rule", ""), finding.get("framework", ""))]), False))
         return blocks
 
 

@@ -37,11 +37,12 @@ pipeline {
                             'varios minutos por corrida. Community Build no soporta análisis ' +
                             'por rama, así que no hay una tercera opción.')
         string(name: 'SONAR_SCANNER_TOOL',
-               defaultValue: 'SonarQube Scanner 8.1.0.6389',
-               description: 'Nombre del SonarScanner declarado en la configuración global de ' +
-                            'Jenkins. Es el que administra el equipo y el que se sabe compatible ' +
-                            'con el servidor. Si no existe, la etapa descarga la versión fijada ' +
-                            'en SONAR_SCANNER_VER.')
+               defaultValue: '',
+               description: 'Opcional. Vacío (recomendado) = la etapa usa siempre la ÚLTIMA ' +
+                            'versión publicada de SonarScanner, resuelta en cada corrida: ' +
+                            'actualizar el servidor SonarQube no rompe el pipeline. Solo si se ' +
+                            'escribe aquí el nombre de un SonarScanner declarado en la ' +
+                            'configuración global de Jenkins se usa ese, con su versión fija.')
     }
 
     environment {
@@ -59,11 +60,6 @@ pipeline {
         HADOLINT_VERSION  = 'v2.12.0'
         SEMGREP_VERSION   = '1.97.0'
         DC_VERSION        = '11.1.0'
-        // Debe ir a la par del servidor. Un scanner muy anterior contra un
-        // SonarQube reciente aborta la subida con "java.net.SocketException:
-        // Socket closed", como ocurrió en el build #14 con el 6.2.1 frente a
-        // Community Build 26.8. Solo se usa si el tool de Jenkins no existe.
-        SONAR_SCANNER_VER = '8.1.0.6389'
         JQ_VERSION        = 'jq-1.7.1'
 
         // Tiempo máximo de espera a que el Compute Engine de SonarQube procese
@@ -411,12 +407,15 @@ docker_scan() {
                         # que ya no están en el árbol de trabajo pero siguen en un
                         # commit se conservan y el reporte los marca como
                         # "SOLO EN HISTORIAL" — no se descartan.
-                        # --redact evita reimprimir credenciales en claro en el JSON.
+                        #
+                        # Sin --redact: el reporte muestra cada secreto tal como
+                        # aparece en el código o en el commit, para que el equipo sepa
+                        # exactamente qué credencial rotar. Consecuencia: el JSON y el
+                        # SARIF de este artefacto contienen los secretos en claro.
                         "${WORKSPACE}/tools/gitleaks" detect \
                             --source "${SRC_DIR}" \
                             --report-format json \
                             --report-path "${RAW}" \
-                            --redact \
                             --exit-code 0 2>&1 | tail -10
 
                         [ -s "${RAW}" ] || echo '[]' > "${RAW}"
@@ -436,7 +435,7 @@ docker_scan() {
                             --source "${SRC_DIR}" \
                             --report-format sarif \
                             --report-path "${OUT}/${REPO_NAME}_Gitleaks_Report_${DOC_CODE}.sarif" \
-                            --redact --exit-code 0 >/dev/null 2>&1
+                            --exit-code 0 >/dev/null 2>&1
                         exit 0
                     '''
                 }
@@ -810,19 +809,26 @@ docker_scan() {
             steps {
                 catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
                     script {
-                        // Se prefiere el SonarScanner declarado en la configuración
-                        // global de Jenkins: es el que mantiene el equipo y el que
-                        // se sabe compatible con la versión del servidor. Descargar
-                        // uno por nuestra cuenta fue lo que rompió el build #14.
+                        // Por defecto no se fija ninguna versión de SonarScanner.
+                        //
+                        // El build #14 se rompió justamente por una versión fija: un
+                        // scanner 6.2.1 contra un servidor 26.8 abortaba la subida con
+                        // "Socket closed". Fijar la versión correcta solo aplaza el
+                        // problema a la siguiente actualización del servidor. Con la
+                        // última versión publicada no hay desfase: desde la 5.0 el
+                        // scanner descarga su motor de análisis del propio servidor,
+                        // así que un scanner reciente acompaña a cualquier servidor.
                         env.SONAR_SCANNER_BIN = ''
-                        try {
-                            env.SONAR_SCANNER_BIN = tool(params.SONAR_SCANNER_TOOL) + '/bin'
-                            echo "SonarScanner administrado por Jenkins: " +
-                                 "${params.SONAR_SCANNER_TOOL}"
-                        } catch (Exception e) {
-                            echo "El tool '${params.SONAR_SCANNER_TOOL}' no está " +
-                                 "configurado en Jenkins (${e.message})."
-                            echo "Se descargará SonarScanner ${env.SONAR_SCANNER_VER}."
+                        if (params.SONAR_SCANNER_TOOL?.trim()) {
+                            try {
+                                env.SONAR_SCANNER_BIN =
+                                    tool(params.SONAR_SCANNER_TOOL.trim()) + '/bin'
+                                echo "SonarScanner fijado por parámetro: " +
+                                     "${params.SONAR_SCANNER_TOOL}"
+                            } catch (Exception e) {
+                                echo "El tool '${params.SONAR_SCANNER_TOOL}' no existe en " +
+                                     "Jenkins (${e.message}). Se usará la última versión."
+                            }
                         }
                     }
                     sh '''
@@ -830,18 +836,49 @@ docker_scan() {
                         if [ -n "${SONAR_SCANNER_BIN}" ] && [ -x "${SONAR_SCANNER_BIN}/sonar-scanner" ]; then
                             export PATH="${SONAR_SCANNER_BIN}:$PATH"
                         else
-                            if [ ! -d "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" ]; then
+                            # Última versión publicada. Dos fuentes: la API de GitHub
+                            # limita las consultas anónimas a 60 por hora, y si se agota
+                            # el cupo la redirección de /releases/latest da la misma
+                            # respuesta sin pasar por la API. El listado de
+                            # binaries.sonarsource.com no sirve: responde 403.
+                            VER=$(curl -sSL --max-time 30 \
+                                "https://api.github.com/repos/SonarSource/sonar-scanner-cli/releases/latest" \
+                                | "${WORKSPACE}/tools/jq" -r '.tag_name // empty' 2>/dev/null)
+                            if [ -z "$VER" ]; then
+                                VER=$(curl -sS -o /dev/null -w '%{redirect_url}' --max-time 30 \
+                                    "https://github.com/SonarSource/sonar-scanner-cli/releases/latest" \
+                                    | sed -E 's#.*/tag/##')
+                            fi
+                            case "$VER" in
+                                [0-9]*.[0-9]*) echo "Última versión publicada de SonarScanner: ${VER}" ;;
+                                *) VER="" ;;
+                            esac
+
+                            if [ -n "$VER" ] && [ ! -x "$HOME/.sonar/sonar-scanner-${VER}/bin/sonar-scanner" ]; then
                                 mkdir -p "$HOME/.sonar"
-                                curl -sSL -o /tmp/sonar-scanner.zip \
-                                  "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${SONAR_SCANNER_VER}-linux-x64.zip"
-                                unzip -q -o /tmp/sonar-scanner.zip -d "$HOME/.sonar/"
-                                mv "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}-linux-x64" \
-                                   "$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}" 2>/dev/null
+                                if curl -sSfL --max-time 300 -o /tmp/sonar-scanner.zip \
+                                     "https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-${VER}-linux-x64.zip"; then
+                                    rm -rf "$HOME/.sonar/sonar-scanner-${VER}-linux-x64" \
+                                           "$HOME/.sonar/sonar-scanner-${VER}"
+                                    unzip -q -o /tmp/sonar-scanner.zip -d "$HOME/.sonar/"
+                                    mv "$HOME/.sonar/sonar-scanner-${VER}-linux-x64" \
+                                       "$HOME/.sonar/sonar-scanner-${VER}"
+                                else
+                                    echo "ADVERTENCIA: no se pudo descargar SonarScanner ${VER}."
+                                fi
                                 rm -f /tmp/sonar-scanner.zip
                             fi
-                            export PATH="$HOME/.sonar/sonar-scanner-${SONAR_SCANNER_VER}/bin:$PATH"
+
+                            # Sin salida a GitHub o a SonarSource: la versión más
+                            # reciente que ya esté en la caché del agente.
+                            if [ -z "$VER" ] || [ ! -x "$HOME/.sonar/sonar-scanner-${VER}/bin/sonar-scanner" ]; then
+                                VER=$(ls -1d "$HOME"/.sonar/sonar-scanner-*/ 2>/dev/null \
+                                      | sed -E 's#.*/sonar-scanner-##; s#/$##' | sort -V | tail -1)
+                                [ -n "$VER" ] && echo "Sin acceso a la última versión; se usa la de la caché: ${VER}"
+                            fi
+                            export PATH="$HOME/.sonar/sonar-scanner-${VER}/bin:$PATH"
                         fi
-                        echo "Scanner en uso: $(command -v sonar-scanner)"
+                        echo "Scanner en uso: $(command -v sonar-scanner || echo 'NINGUNO')"
 
                         cd "${SRC_DIR}"
 

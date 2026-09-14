@@ -31,8 +31,15 @@ REGLA DE EXTENSIÓN DE CAMPO — RECORTE A 300 CARACTERES
     tabla puede crecer más que una página, que era el único caso capaz de
     abortar la generación del PDF en reportlab.
 
+    Dos excepciones a la regla, porque recortarlas las inutiliza:
+      · Refs  — las referencias se imprimen como [1] [2] [3], cada número con
+                su URL detrás. Lo visible son tres caracteres por enlace, así que
+                la URL puede medir lo que mida sin romperse con un "...".
+      · Full  — valores que deben leerse completos (los secretos de Gitleaks).
+                Se trocean en filas de continuación en vez de recortarse.
+
 Codificación de documentos:
-    SM-CYBER-{SIGLAS_REPO}-{MOTOR}-{BUILD_NUMBER}
+    CYBER-{SIGLAS_REPO}-{MOTOR}-{BUILD_NUMBER}
 
     Las siglas se derivan de las mayúsculas del nombre del repositorio
     (SimonMobility.Platform.Back.SimonPayment → SMPBSP), de modo que el código
@@ -279,6 +286,77 @@ DETAIL_MAX_CHARS = 300
 ELLIPSIS = "..."
 
 
+class Refs(list):
+    """
+    Referencias de un hallazgo: una lista de URLs.
+
+    Se imprimen como [1] [2] [3], cada número con su URL como hipervínculo. Así
+    la URL no queda sujeta al recorte de DETAIL_MAX_CHARS — un enlace cortado en
+    "..." deja de funcionar — ni se mezcla con texto que no es un enlace. Una
+    lista vacía es falsa, de modo que la fila no se imprime.
+    """
+
+
+class Full(str):
+    """
+    Valor que se imprime íntegro, sin el recorte de DETAIL_MAX_CHARS.
+
+    Para campos que pierden su sentido recortados, como el secreto que detecta
+    Gitleaks. Los valores largos se trocean en filas de continuación de
+    FULL_ROW_CHARS caracteres, para que ninguna fila supere el alto de página.
+    """
+
+
+# Longitud de cada fila de continuación de un valor Full. En monoespaciada a la
+# anchura de la columna de valores son unas veinte líneas: muy por debajo del
+# alto útil de página, que es lo que haría abortar a reportlab.
+FULL_ROW_CHARS = 1500
+
+_URL_EN_TEXTO = re.compile(r"https?://[^\s<>\"'\[\]{}|\\^`]+")
+
+
+def extract_urls(*values):
+    """
+    Extrae las URLs de cualquier combinación de textos, listas y diccionarios,
+    sin duplicados y en el orden en que aparecen.
+
+    Los motores mezclan enlaces con texto que no lo es: Dependency-Check antepone
+    "[NPM Advisory reference: ]" a cada URL y Semgrep incluye un diccionario de
+    metadatos de la regla. Solo interesa la URL.
+    """
+    urls = Refs()
+
+    def _recorrer(valor):
+        if valor is None:
+            return
+        if isinstance(valor, dict):
+            for anidado in valor.values():
+                _recorrer(anidado)
+        elif isinstance(valor, (list, tuple)):
+            for anidado in valor:
+                _recorrer(anidado)
+        else:
+            for url in _URL_EN_TEXTO.findall(str(valor)):
+                url = url.rstrip(".,;:!?")
+                while url.endswith(")") and url.count("(") < url.count(")"):
+                    url = url[:-1]
+                if url and url not in urls:
+                    urls.append(url)
+
+    for valor in values:
+        _recorrer(valor)
+    return urls
+
+
+def refs_markup(urls):
+    """[1] [2] [3], cada número enlazado a su URL."""
+    return " ".join(
+        f'<link href="{html.escape(url, quote=True)}" color="#0563C1">'
+        f'<u>[{numero}]</u></link>'
+        for numero, url in enumerate(urls, start=1)
+    )
+
+
 def clip_text(value, limit=DETAIL_MAX_CHARS):
     """
     Recorta un valor a `limit` caracteres marcando el corte con "...".
@@ -523,15 +601,6 @@ class SMReportBase:
     # pipeline y dejan de ser gemelos. Vacío = se usa la homologación genérica.
     SEVERITY_MAP = {}
 
-    # Anchos relativos de la tabla resumen de hallazgos (deben sumar 1.0)
-    SUMMARY_COL_RATIOS = (0.15, 0.21, 0.28, 0.36)
-
-    # Ancho mínimo de la primera columna (severidad) como fracción del ancho
-    # útil. 0.15 × 6,5" = 0,975" = 70,2 pt; descontado el relleno lateral quedan
-    # 64,2 pt, frente a los 60,0 pt que mide "SIN CLASIFICAR", la etiqueta más
-    # larga de la escala. Ninguna severidad parte de renglón.
-    SEV_COL_RATIO = 0.15
-
     def __init__(self, json_path, pdf_path, repo_name="", branch_name="",
                  build_number="0", commit_sha="", repo_url="",
                  logo_filename="Header_Simon.png",
@@ -641,35 +710,6 @@ class SMReportBase:
         add(ParagraphStyle(
             name="SMCellHead", fontName=FONT_BOLD, fontSize=FONT_SIZE_BODY,
             leading=FONT_SIZE_BODY * 1.25, textColor=WHITE, alignment=TA_LEFT,
-        ))
-        # Tablas densas de hallazgos: mismo estilo, cuerpo reducido para que
-        # quepan las columnas sin recortar contenido.
-        add(ParagraphStyle(
-            name="SMCellDense", fontName=FONT_REGULAR, fontSize=FONT_SIZE_SMALL,
-            leading=FONT_SIZE_SMALL * 1.25, textColor=TEXT_BODY,
-            alignment=TA_LEFT,
-        ))
-        # Cuerpo mínimo, para la única tabla de nueve columnas del pipeline
-        # (cobertura por herramienta en el reporte consolidado).
-        add(ParagraphStyle(
-            name="SMCellMicro", fontName=FONT_REGULAR, fontSize=FONT_SIZE_HEADER,
-            leading=FONT_SIZE_HEADER * 1.3, textColor=TEXT_BODY,
-            alignment=TA_LEFT,
-        ))
-        # Variante centrada: en el template las columnas numéricas van centradas.
-        # Debe ser un estilo propio porque el ALIGN de TableStyle no afecta al
-        # contenido de un Paragraph, solo al de una cadena suelta.
-        add(ParagraphStyle(
-            name="SMCellMicroNum", parent=self.styles["SMCellMicro"],
-            alignment=TA_CENTER,
-        ))
-        # Etiqueta de severidad dentro de una tabla densa. Va un punto más
-        # pequeña y con interlineado justo para que "INFORMATIVA" o "SIN
-        # CLASIFICAR" quepan en un solo renglón de la columna de severidad.
-        add(ParagraphStyle(
-            name="SMCellSev", fontName=FONT_BOLD, fontSize=FONT_SIZE_SMALL - 1.0,
-            leading=(FONT_SIZE_SMALL - 1.0) * 1.2, textColor=TEXT_BODY,
-            alignment=TA_LEFT,
         ))
         add(ParagraphStyle(
             name="SMMono", fontName=FONT_MONO, fontSize=FONT_SIZE_SMALL - 0.5,
@@ -795,32 +835,21 @@ class SMReportBase:
             ("RIGHTPADDING", (0, 0), (-1, -1), 6),
         ])
 
-    def _head_cells(self, labels, dense=False):
-        style = self.styles["SMCellHead"]
-        if dense:
-            style = ParagraphStyle("SMCellHeadDense", parent=style,
-                                   fontSize=FONT_SIZE_SMALL,
-                                   leading=FONT_SIZE_SMALL * 1.25)
-        return [Paragraph(f"<b>{esc(l)}</b>", style) for l in labels]
+    def _head_cells(self, labels):
+        return [Paragraph(f"<b>{esc(l)}</b>", self.styles["SMCellHead"])
+                for l in labels]
 
-    def cell(self, value, mono=False, dense=False, micro=False):
+    def cell(self, value, mono=False):
         """
         Celda de tabla. El texto se envuelve y, si supera DETAIL_MAX_CHARS, se
         recorta terminando en "..." (regla de extensión de campo del módulo).
         """
-        if mono:
-            style = self.styles["SMMono"]
-        elif micro:
-            style = self.styles["SMCellMicro"]
-        elif dense:
-            style = self.styles["SMCellDense"]
-        else:
-            style = self.styles["SMCell"]
+        style = self.styles["SMMono" if mono else "SMCell"]
         return Paragraph(linkify(clip_text(value)[0]), style)
 
-    def sev_cell(self, severity, dense=False):
+    def sev_cell(self, severity):
         sev = self.sev(severity)
-        style = self.styles["SMCellSev" if dense else "SMCell"]
+        style = self.styles["SMCell"]
         return Paragraph(
             f'<b><font color="#{SEV_TEXT[sev].hexval()[2:]}">{SEV_LABEL_ES[sev]}</font></b>',
             style,
@@ -902,8 +931,7 @@ class SMReportBase:
             "1. Resumen",
             "2. Distribución por severidad y criticidad",
             "3. Umbrales CVSSv3 y acuerdos de nivel de servicio",
-            f"4. Hallazgos consolidados ({self.TOOL_NAME})",
-            "5. Detalle completo de hallazgos",
+            "4. Detalle completo de hallazgos",
         ]
 
     def toc(self):
@@ -1106,108 +1134,6 @@ class SMReportBase:
 
     # ── Hallazgos ──────────────────────────────────────────────────────────
 
-    def findings_columns(self):
-        return ["Sev.", "Regla", "Ubicación", "Descripción"]
-
-    def finding_row(self, finding):
-        return [
-            self.sev_cell(finding.get("severity")),
-            self.cell(finding.get("rule", "")),
-            self.cell(finding.get("location", ""), mono=True),
-            self.cell(finding.get("description", "")),
-        ]
-
-    def findings_table_section(self):
-        el = [
-            CondPageBreak(SECTION_MIN_SPACE),
-            Paragraph(f"4. Hallazgos consolidados ({esc(self.TOOL_NAME)})",
-                      self.styles["SMH1"]),
-        ]
-
-        if not self.findings:
-            el.append(Paragraph(
-                "No se registraron hallazgos para esta herramienta en el alcance analizado.",
-                self.styles["SMBody"],
-            ))
-            return el
-
-        el.append(Paragraph(
-            f"Se listan la totalidad de los <b>{len(self.findings)}</b> hallazgos "
-            f"reportados por {esc(self.TOOL_NAME)}, ordenados por severidad "
-            f"descendente. Los campos que superan los {DETAIL_MAX_CHARS} caracteres "
-            f"se muestran recortados y terminan en «{ELLIPSIS}».",
-            self.styles["SMBody"],
-        ))
-
-        el.append(Spacer(1, SPACE_BEFORE_TABLE))
-        el.append(self.build_findings_table(
-            self._sorted_findings(), self.findings_columns(),
-            self.summary_widths(), self.finding_row,
-        ))
-        return el
-
-    def summary_widths(self, usable=6.5 * inch):
-        """
-        Convierte SUMMARY_COL_RATIOS en anchos absolutos, garantizando que la
-        columna de severidad nunca baje de SEV_COL_RATIO. Con menos ancho que
-        ese, etiquetas como "INFORMATIVA" o "SIN CLASIFICAR" se parten en dos
-        renglones y desalinean visualmente toda la tabla.
-        """
-        ratios = list(self.SUMMARY_COL_RATIOS)
-        if len(ratios) >= 2 and ratios[0] < self.SEV_COL_RATIO:
-            resto = sum(ratios[1:])
-            factor = (1.0 - self.SEV_COL_RATIO) / resto if resto else 1.0
-            ratios = [self.SEV_COL_RATIO] + [r * factor for r in ratios[1:]]
-        return [usable * r for r in ratios]
-
-    def _densify(self, cell_value, sev_column=False):
-        """
-        Reconstruye una celda con el cuerpo reducido de las tablas de hallazgos.
-
-        Se hace en un único punto — y no en el `finding_row` de cada motor —
-        para que las nueve tablas de hallazgos del pipeline compartan tamaño de
-        letra. La columna de severidad usa además un cuerpo un punto menor, que
-        es lo que permite que "INFORMATIVA" o "SIN CLASIFICAR" quepan en un
-        renglón sin robarle ancho a la descripción.
-        """
-        if not isinstance(cell_value, Paragraph):
-            return cell_value
-        origen = getattr(cell_value, "text", "")
-        actual = getattr(cell_value.style, "name", "")
-        if actual == "SMMono":
-            return cell_value
-        destino = self.styles["SMCellSev" if sev_column else "SMCellDense"]
-        return Paragraph(origen, destino)
-
-    def build_findings_table(self, findings, columns, widths, row_builder,
-                             font_size=8):
-        """
-        Tabla resumen de hallazgos: una fila por hallazgo, sin excepciones.
-
-        El recorte a DETAIL_MAX_CHARS que aplica `cell()` acota la altura de
-        cualquier fila, de modo que ya no puede darse el caso que reportlab no
-        sabe manejar — una fila más alta que la página, que aborta el PDF — ni
-        hacen falta filas de continuación.
-        """
-        rows = [self._head_cells(columns, dense=True)]
-        row_severities = []
-
-        for finding in findings:
-            rows.append([self._densify(c, sev_column=(i == 0))
-                         for i, c in enumerate(row_builder(finding))])
-            row_severities.append(self.sev(finding.get("severity")))
-
-        table = Table(rows, colWidths=widths, repeatRows=1)
-        style = self._table_style(body_font_size=font_size)
-        # La columna de severidad va con relleno lateral mínimo: cada punto que
-        # se le quita al margen es un punto que gana la etiqueta para no partirse.
-        style.add("LEFTPADDING", (0, 0), (0, -1), 3)
-        style.add("RIGHTPADDING", (0, 0), (0, -1), 3)
-        for idx, sev in enumerate(row_severities, start=1):
-            style.add("BACKGROUND", (0, idx), (0, idx), SEV_FILL[sev])
-        table.setStyle(style)
-        return table
-
     def _sorted_findings(self):
         return sorted(
             self.findings,
@@ -1221,7 +1147,6 @@ class SMReportBase:
         Devuelve una lista de tuplas (etiqueta, valor, es_monoespaciado).
         """
         blocks = [
-            ("Severidad", SEV_LABEL_ES[self.sev(finding.get("severity"))], False),
             ("Regla / Identificador", finding.get("rule", ""), True),
             ("Ubicación", finding.get("location", ""), True),
             ("Descripción", finding.get("description", ""), False),
@@ -1243,10 +1168,45 @@ class SMReportBase:
                 blocks.append((label, value, mono))
         return blocks
 
+    def _detail_rows(self, label, value, mono):
+        """
+        Filas de la ficha para un campo. Tres casos:
+
+          · Refs  → una fila con [1] [2] [3] enlazados; vacía, ninguna fila.
+          · Full  → el valor íntegro, troceado en filas de continuación.
+          · resto → una fila recortada a DETAIL_MAX_CHARS; si hubo recorte, la
+                    etiqueta pasa a su variante "parcial".
+        """
+        def etiqueta(texto):
+            return Paragraph(f"<b>{esc(texto)}</b>", self.styles["SMCell"])
+
+        estilo = self.styles["SMMono" if mono else "SMCell"]
+
+        if isinstance(value, Refs):
+            if not value:
+                return []
+            return [[etiqueta(label),
+                     Paragraph(refs_markup(value), self.styles["SMCell"]), ""]]
+
+        if isinstance(value, Full):
+            filas = []
+            for inicio in range(0, max(len(value), 1), FULL_ROW_CHARS):
+                trozo = str(value)[inicio:inicio + FULL_ROW_CHARS]
+                filas.append([
+                    etiqueta(label if inicio == 0 else f"{label} (continuación)"),
+                    Paragraph(esc(trozo).replace("\n", "<br/>"), estilo),
+                    "",
+                ])
+            return filas
+
+        texto, recortado = clip_text(value)
+        return [[etiqueta(partial_label(label) if recortado else label),
+                 Paragraph(linkify(texto), estilo), ""]]
+
     def findings_detail_section(self):
         el = [
             CondPageBreak(SECTION_MIN_SPACE),
-            Paragraph("5. Detalle completo de hallazgos", self.styles["SMH1"]),
+            Paragraph("4. Detalle completo de hallazgos", self.styles["SMH1"]),
         ]
 
         if not self.findings:
@@ -1257,13 +1217,16 @@ class SMReportBase:
 
         el.append(Paragraph(
             "Cada hallazgo se presenta con todos los campos que expone la herramienta: "
-            "archivo, línea, categoría, descripción, referencias y — cuando la "
-            "herramienta lo provee — autor y commit de origen. Los campos que superan "
-            f"los {DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
-            f"commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
-            f"indica con la palabra «parcial» y el texto termina en «{ELLIPSIS}» "
-            "y su contenido íntegro queda en el JSON y el SARIF nativos que el "
-            "pipeline archiva junto a estos PDF en esta misma ejecución.",
+            "archivo, línea, categoría, descripción y — cuando la herramienta lo "
+            "provee — autor y commit de origen. La severidad figura en la casilla de "
+            "color de la cabecera de cada ficha. Las referencias se numeran [1], [2], "
+            "[3]: cada número es un enlace directo a la documentación o a la solución "
+            "del problema. Los campos que superan los "
+            f"{DETAIL_MAX_CHARS} caracteres (fragmentos de código, mensajes de "
+            "commit, flujos de ejecución) se presentan recortados: su etiqueta lo "
+            f"indica con la palabra «parcial», el texto termina en «{ELLIPSIS}» y su "
+            "contenido íntegro queda en el JSON y el SARIF nativos que el pipeline "
+            "archiva junto a estos PDF en esta misma ejecución.",
             self.styles["SMBody"],
         ))
 
@@ -1295,16 +1258,9 @@ class SMReportBase:
                 self.sev_cell(finding.get("severity")),
             ]]
 
-            # El recorte a DETAIL_MAX_CHARS acota la altura de cada fila.
+            # Cada campo aporta una o más filas (ver `_detail_rows`).
             for label, value, mono in self.finding_detail_blocks(finding):
-                texto, recortado = clip_text(value)
-                etiqueta = partial_label(label) if recortado else label
-                rows.append([
-                    Paragraph(f"<b>{esc(etiqueta)}</b>", self.styles["SMCell"]),
-                    Paragraph(linkify(texto),
-                              self.styles["SMMono" if mono else "SMCell"]),
-                    "",
-                ])
+                rows.extend(self._detail_rows(label, value, mono))
 
             ficha = Table(rows,
                           colWidths=[1.5 * inch, 3.8 * inch, 1.2 * inch])
@@ -1413,7 +1369,6 @@ class SMReportBase:
         elements.extend(self.executive_summary())
         elements.extend(self.severity_section())
         elements.extend(self.cvss_section())
-        elements.extend(self.findings_table_section())
         elements.extend(self.findings_detail_section())
         return elements
 
