@@ -229,7 +229,19 @@ docker_scan() {
         fi
     fi
 
-    CID=$(docker create "$IMAGE" "$@" 2>&1)
+    # Tope de memoria por escáner. Los escáneres son contenedores hermanos en el host
+    # (no cuentan dentro del límite de Jenkins): sin tope, uno desbocado podía dejar sin
+    # memoria a SonarQube o al propio Jenkins. Los topes dejan margen sobre lo que cada
+    # herramienta necesita (Semgrep se limita a sí mismo con --max-memory 4000 MB), y
+    # memory-swap igual al tope evita que un escáner empuje al host al swap.
+    case "$IMAGE" in
+        semgrep/*)           SCAN_MEM=5g ;;
+        checkmarx/kics*)     SCAN_MEM=3g ;;
+        aquasec/trivy*)      SCAN_MEM=3g ;;
+        bridgecrew/checkov*) SCAN_MEM=3g ;;
+        *)                   SCAN_MEM=3g ;;
+    esac
+    CID=$(docker create --memory "$SCAN_MEM" --memory-swap "$SCAN_MEM" "$IMAGE" "$@" 2>&1)
     case "$CID" in
         *[!0-9a-f]*|"")
             echo "[docker_scan] ERROR al crear el contenedor de $IMAGE:"
@@ -558,7 +570,12 @@ docker_scan() {
                         # a diferencia de los bind mounts de rutas del workspace.
                         docker volume create owasp_db_data >/dev/null 2>&1
 
+                        # Dependency-Check es una JVM: con tope de contenedor su heap por
+                        # defecto sería el 25% del tope, así que se fija explícito (3 GB) dentro
+                        # de un tope de 4 GB para que no quede más corto que antes.
                         CID=$(docker create \
+                            --memory 4g --memory-swap 4g \
+                            -e JAVA_OPTS="-Xmx3g" \
                             -v owasp_db_data:/usr/share/dependency-check/data \
                             "owasp/dependency-check:${DC_VERSION}" \
                             --scan /scan \
@@ -951,15 +968,26 @@ docker_scan() {
                             echo "── SonarQube: intento ${INTENTO} de 3 ──"
                             rm -rf .scannerwork
 
+                            # El token NO va como -Dsonar.token: en la línea de
+                            # comandos quedaría visible en la lista de procesos
+                            # del agente. SonarScanner lee SONAR_TOKEN del
+                            # entorno por sí solo (ya exportado por credentials()).
+                            #
+                            # devsecops/** se excluye porque en los repos esa carpeta
+                            # contiene el código de GitHub Actions, que no se analiza.
+                            #
+                            # La cobertura no aplica en la empresa (no se ejecutan
+                            # pruebas unitarias) y se desactiva en el servidor con
+                            # sonar.coverage.exclusions; aquí no se importa nada.
                             sonar-scanner \
                                 -Dsonar.projectKey="${SONAR_PROJECT_KEY}" \
                                 -Dsonar.projectName="${SONAR_PROJECT_KEY}" \
                                 -Dsonar.projectVersion="${BUILD_NUMBER}" \
                                 -Dsonar.host.url="${SONAR_HOST_URL_LOCAL}" \
-                                -Dsonar.token="${SONAR_TOKEN}" \
                                 -Dsonar.sources=. \
                                 -Dsonar.sourceEncoding=UTF-8 \
-                                -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/dist/**,**/target/**,**/build/**,**/*.min.js,**/*.min.css,**/coverage/**" \
+                                -Dsonar.scm.provider=git \
+                                -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/venv/**,**/site-packages/**,**/__pycache__/**,**/.next/**,**/obj/**,**/dist/**,**/target/**,**/build/**,**/*.min.js,**/*.min.css,**/coverage/**,**/*.exe,**/__debug_bin*" \
                                 -Dsonar.qualitygate.wait=false 2>&1 | tail -20
 
                             # report-task.txt solo existe si el escaneo llego al

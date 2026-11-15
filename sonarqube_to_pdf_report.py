@@ -35,26 +35,38 @@ import urllib.request
 from collections import defaultdict
 
 from reportlab.lib.units import inch
-from reportlab.platypus import Paragraph, Spacer, Table
+from reportlab.platypus import CondPageBreak, Paragraph, Spacer, Table
 
 from sm_references import sonar_reference
-from sm_report_style import Refs, SMReportBase, SPACE_AFTER_TABLE, SPACE_BEFORE_TABLE
+from sm_report_style import (
+    Refs, SECTION_MIN_SPACE, SMReportBase, SPACE_AFTER_TABLE, SPACE_BEFORE_TABLE,
+    esc,
+)
 
+# Escala NATIVA de SonarQube para la calidad de código. Se muestra en texto
+# plano y sin los colores de la tabla CVSSv3, para que no se confunda con la
+# severidad de una vulnerabilidad.
+QUALITY_SEV_ORDER = ["BLOCKER", "HIGH", "MEDIUM", "LOW", "INFO"]
+QUALITY_SEV_ES = {"BLOCKER": "Bloqueante", "HIGH": "Alta", "MEDIUM": "Media",
+                  "LOW": "Baja", "INFO": "Informativa"}
+_CLASSIC_TO_IMPACT = {"CRITICAL": "HIGH", "MAJOR": "MEDIUM", "MINOR": "LOW"}
+
+# La cobertura y las pruebas unitarias NO aplican en la empresa (los repos no
+# ejecutan pruebas): no se consultan ni se muestran, para que nunca influyan en
+# el reporte. Tampoco se muestra el estado del Quality Gate de SonarQube: el
+# veredicto lo emite el Quality Gate consolidado de la pipeline.
 METRIC_KEYS = (
-    "bugs,vulnerabilities,code_smells,security_hotspots,coverage,"
+    "bugs,vulnerabilities,code_smells,security_hotspots,"
     "duplicated_lines_density,ncloc,sqale_index,sqale_rating,reliability_rating,"
-    "security_rating,alert_status,tests,test_success_density,lines,files,complexity,"
-    "cognitive_complexity"
+    "security_rating,lines,files,complexity,cognitive_complexity"
 )
 
 METRIC_LABELS = {
-    "alert_status": "Estado del Quality Gate",
     "bugs": "Bugs",
     "vulnerabilities": "Vulnerabilidades",
     "security_hotspots": "Security Hotspots",
     "code_smells": "Code Smells",
     "sqale_index": "Deuda técnica (minutos)",
-    "coverage": "Cobertura de pruebas (%)",
     "duplicated_lines_density": "Líneas duplicadas (%)",
     "ncloc": "Líneas de código",
     "lines": "Líneas totales",
@@ -64,8 +76,6 @@ METRIC_LABELS = {
     "reliability_rating": "Calificación de fiabilidad",
     "security_rating": "Calificación de seguridad",
     "sqale_rating": "Calificación de mantenibilidad",
-    "tests": "Pruebas ejecutadas",
-    "test_success_density": "Éxito de pruebas (%)",
 }
 
 RATING_LETTER = {"1.0": "A", "2.0": "B", "3.0": "C", "4.0": "D", "5.0": "E"}
@@ -120,29 +130,55 @@ def fetch_consolidated(sonar_url, token, project_key):
         {"component": {"measures": []}},
     )
 
+    # Se descarga TODO lo vigente (abierto o confirmado), un tipo por consulta
+    # para que cada uno tenga su propio tope de 10.000 issues (límite de la API):
+    #   · VULNERABILITY → vulnerabilidades reales: cuentan para el veredicto.
+    #   · BUG y CODE_SMELL → calidad de código (Clean Code): se reportan, pero
+    #     son informativos y NO cuentan para los umbrales.
+    # Quedan fuera los issues ya resueltos, falsos positivos o riesgos aceptados.
+    # La API no pagina más allá de 10.000 resultados por consulta. Bugs y code
+    # smells se piden además por severidad de impacto para que un proyecto con
+    # más de 10.000 smells no pierda hallazgos en silencio.
     issues = []
-    page = 1
-    while page <= 20:  # tope de seguridad: 20 páginas × 500 = 10.000 issues
+    consultas = [("VULNERABILITY", "")] + [
+        (t, f"&impactSeverities={s}")
+        for t in ("BUG", "CODE_SMELL")
+        for s in ("BLOCKER", "HIGH", "MEDIUM", "LOW", "INFO")
+    ]
+    for issue_type, extra in consultas:
+        page = 1
+        while page <= 20:  # 20 páginas × 500 = 10.000 issues por consulta
+            payload = _api_get(
+                sonar_url, token,
+                f"issues/search?componentKeys={project_key}"
+                f"&types={issue_type}&issueStatuses=OPEN,CONFIRMED{extra}"
+                f"&ps=500&p={page}&s=SEVERITY&asc=false&additionalFields=_all",
+                {"issues": []},
+                critical=True,
+            )
+            batch = payload.get("issues", []) or []
+            issues.extend(batch)
+            if len(batch) < 500:
+                break
+            page += 1
+
+    # Hotspots pendientes de revisión, con paginación. Los ya revisados
+    # (seguros o corregidos) no son hallazgos abiertos y no se cuentan.
+    hotspots = {"hotspots": []}
+    hs_page = 1
+    while hs_page <= 20:
         payload = _api_get(
             sonar_url, token,
-            f"issues/search?componentKeys={project_key}"
-            f"&types=BUG,VULNERABILITY,CODE_SMELL&ps=500&p={page}"
-            f"&s=SEVERITY&asc=false&additionalFields=_all",
-            {"issues": []},
+            f"hotspots/search?projectKey={project_key}&status=TO_REVIEW"
+            f"&ps=500&p={hs_page}",
+            {"hotspots": []},
             critical=True,
         )
-        batch = payload.get("issues", []) or []
-        issues.extend(batch)
+        batch = payload.get("hotspots", []) or []
+        hotspots["hotspots"].extend(batch)
         if len(batch) < 500:
             break
-        page += 1
-
-    hotspots = _api_get(
-        sonar_url, token,
-        f"hotspots/search?projectKey={project_key}&ps=500",
-        {"hotspots": []},
-        critical=True,
-    )
+        hs_page += 1
     quality_gate = _api_get(
         sonar_url, token,
         f"qualitygates/project_status?projectKey={project_key}",
@@ -185,24 +221,28 @@ class SonarQubeReport(SMReportBase):
         "instancia corporativa de SonarQube."
     )
 
-    # Paridad con sec-sonarqube.yml de GitHub Actions.
+    # Solo se cuentan vulnerabilidades reales (tipo VULNERABILITY) y hotspots
+    # pendientes de revisión; los code smells y bugs no llegan a este reporte
+    # como hallazgos.
     #
-    # Ojo con CRITICAL y MAJOR: la escala de SonarQube no es la institucional.
-    # Un "CRITICAL" de SonarQube suele ser un code smell de mantenibilidad
-    # (complejidad cognitiva, literales duplicados), no una vulnerabilidad
-    # explotable. Homologarlo a CRÍTICA lo metería en el SLA de 24 horas junto
-    # a los secretos expuestos y desvirtuaría la priorización. Actions ya lo
-    # resuelve bajando un nivel, y aquí se replica ese criterio.
+    # La severidad se toma del IMPACTO DE SEGURIDAD de cada issue (modelo
+    # actual de SonarQube): BLOCKER → CRÍTICA, HIGH → ALTA, MEDIUM → MEDIA,
+    # LOW → BAJA, INFO → INFORMATIVA. Los hotspots usan su probabilidad de
+    # vulnerabilidad (HIGH / MEDIUM / LOW) con ese mismo criterio.
     #
-    # HOTSPOT es una clave interna: los security hotspots se cuentan como ALTA
-    # con independencia de su probabilidad, igual que en Actions.
+    # Las claves CRITICAL / MAJOR / MINOR son la escala antigua de SonarQube y
+    # solo se usan como respaldo cuando el issue no trae impactos. En esa
+    # escala un "CRITICAL" no es crítico en la tabla institucional, por eso baja
+    # un nivel, igual que en el workflow de GitHub Actions.
     SEVERITY_MAP = {
         "BLOCKER": "CRITICAL",
+        "HIGH": "HIGH",
+        "MEDIUM": "MEDIUM",
+        "LOW": "LOW",
+        "INFO": "INFO",
         "CRITICAL": "HIGH",
         "MAJOR": "MEDIUM",
         "MINOR": "LOW",
-        "INFO": "INFO",
-        "HOTSPOT": "HIGH",
     }
 
     def load(self):
@@ -212,6 +252,8 @@ class SonarQubeReport(SMReportBase):
         # corrupto produzca un reporte "NO EVALUADO" en lugar de abortar la
         # generación de TODO el lote de PDF.
         self.measures = {}
+        self.quality = []   # bugs y code smells: informativos, fuera del veredicto
+        self.quality_stats = {}
         self.qg_status = "NO EVALUADO"
         self.project_key = ""
         self.sonar_url = ""
@@ -252,6 +294,8 @@ class SonarQubeReport(SMReportBase):
         by_type = defaultdict(int)
         by_file = defaultdict(int)
         by_rule = defaultdict(int)
+        quality_by_type = defaultdict(int)
+        quality_by_rule = defaultdict(int)
 
         # ── Issues (bugs, vulnerabilidades, code smells) ────────────────────
         for issue in data.get("issues", []) or []:
@@ -277,8 +321,26 @@ class SonarQubeReport(SMReportBase):
 
             rule = issue.get("rule", "")
 
-            self.findings.append({
-                "severity": issue.get("severity", "INFO"),
+            # Severidad del impacto de SEGURIDAD; si el issue no trae impactos
+            # (servidor antiguo) se usa la severidad clásica como respaldo.
+            is_vuln = issue_type == "VULNERABILITY"
+            # Calidad de software a la que pertenece el hallazgo: SECURITY para
+            # vulnerabilidades; RELIABILITY / MAINTAINABILITY para bugs y smells.
+            wanted = ("SECURITY",) if is_vuln else ("RELIABILITY", "MAINTAINABILITY")
+            security_severity = next(
+                (i.get("severity") for i in (issue.get("impacts", []) or [])
+                 if i.get("softwareQuality") in wanted),
+                None,
+            )
+
+            item = {
+                "severity": security_severity or issue.get("severity", "INFO"),
+                "clasificacion": (
+                    "Vulnerabilidad real: cuenta para el veredicto"
+                    if is_vuln else
+                    "Calidad de código (Clean Code): informativo, no es una "
+                    "vulnerabilidad y no cuenta para el veredicto"
+                ),
                 "kind": {
                     "BUG": "Bug",
                     "VULNERABILITY": "Vulnerabilidad",
@@ -300,12 +362,21 @@ class SonarQubeReport(SMReportBase):
                     f"{i.get('softwareQuality', '')}: {i.get('severity', '')}"
                     for i in (issue.get("impacts", []) or [])
                 ),
-            })
+            }
 
-            by_type[self.findings[-1]["kind"]] += 1
-            by_file[file_path] += 1
-            if rule:
-                by_rule[rule] += 1
+            # Solo las vulnerabilidades entran en `findings`, que es lo que
+            # cuentan los umbrales, el consolidado y los PDF de la sección 4.
+            # La calidad de código va aparte, en la sección 5.
+            if is_vuln:
+                self.findings.append(item)
+                by_type[item["kind"]] += 1
+                by_file[file_path] += 1
+                if rule:
+                    by_rule[rule] += 1
+            else:
+                self.quality.append(item)
+                quality_by_type[item["kind"]] += 1
+                quality_by_rule[rule] += 1
 
         # ── Security Hotspots ───────────────────────────────────────────────
         for hotspot in data.get("hotspots", []) or []:
@@ -313,10 +384,12 @@ class SonarQubeReport(SMReportBase):
             file_path = component.split(":", 1)[-1] if ":" in component else component
 
             self.findings.append({
-                # Clave interna: todo hotspot cuenta como ALTA (paridad con
-                # Actions). La probabilidad nativa se conserva aparte para que
-                # el detalle del hallazgo la muestre sin alterar el conteo.
-                "severity": "HOTSPOT",
+                # La severidad es la probabilidad de vulnerabilidad del hotspot
+                # (HIGH / MEDIUM / LOW). Sin dato se asume ALTA, el criterio más
+                # conservador.
+                "severity": (hotspot.get("vulnerabilityProbability") or "HIGH").upper(),
+                "clasificacion": "Vulnerabilidad real (hotspot pendiente de "
+                                 "revisión): cuenta para el veredicto",
                 "probabilidad": hotspot.get("vulnerabilityProbability", ""),
                 "kind": "Security Hotspot",
                 "rule": hotspot.get("ruleKey", ""),
@@ -332,6 +405,11 @@ class SonarQubeReport(SMReportBase):
             })
             by_type["Security Hotspot"] += 1
             by_file[file_path] += 1
+
+        self.quality_stats = {
+            "Calidad de código por tipo": dict(quality_by_type),
+            "Calidad de código por regla": dict(quality_by_rule),
+        }
 
         self.extra_stats = {
             "Hallazgos por tipo": dict(by_type),
@@ -355,10 +433,6 @@ class SonarQubeReport(SMReportBase):
                     pass
             rows.append([self.cell(label), self.cell(value)])
 
-        rows.append([
-            self.cell("Estado del Quality Gate (consultado)"),
-            self.cell(self.qg_status),
-        ])
         table = Table(rows, colWidths=[3.6 * inch, 2.9 * inch], repeatRows=1)
         table.setStyle(self._table_style())
         return table
@@ -373,16 +447,15 @@ class SonarQubeReport(SMReportBase):
         return elements
 
     def executive_summary(self, extra_paragraphs=None):
-        extra = []
-        if getattr(self, "qg_status", ""):
-            estado = {
-                "OK": "APROBADO", "ERROR": "FALLIDO", "WARN": "CON ADVERTENCIAS",
-            }.get(self.qg_status, self.qg_status)
-            extra.append(
-                f"<b>Quality Gate de SonarQube:</b> {estado}. Este veredicto proviene "
-                f"de la instancia corporativa de SonarQube y es independiente de los "
-                f"umbrales CVSSv3 del pipeline DevSecOps."
-            )
+        extra = [
+            "<b>Alcance del conteo:</b> el veredicto y las secciones 2 a 4 cuentan "
+            "únicamente las <b>vulnerabilidades reales</b>: vulnerabilidades abiertas "
+            "o confirmadas y security hotspots pendientes de revisión. Los bugs y "
+            "code smells (<b>calidad de código, Clean Code</b>) se reportan completos "
+            f"en la sección 5 ({len(getattr(self, 'quality', []))} hallazgos), son "
+            "solo informativos y no cuentan para los umbrales. La cobertura de "
+            "pruebas no aplica."
+        ]
         debt = self.measures.get("sqale_index") if hasattr(self, "measures") else None
         if debt:
             try:
@@ -396,8 +469,92 @@ class SonarQubeReport(SMReportBase):
                 pass
         return super().executive_summary(extra_paragraphs=extra)
 
+    def toc_entries(self):
+        return super().toc_entries() + [
+            "5. Calidad de código (informativo, no cuenta para el veredicto)",
+        ]
+
+    @staticmethod
+    def _quality_sev(raw):
+        key = str(raw or "INFO").strip().upper()
+        key = _CLASSIC_TO_IMPACT.get(key, key)
+        return key if key in QUALITY_SEV_ORDER else "INFO"
+
+    def findings_detail_section(self):
+        el = super().findings_detail_section()
+        el.extend(self.quality_section())
+        return el
+
+    def quality_section(self):
+        """
+        Sección 5: bugs y code smells. Misma tabla de estilo que el resto del
+        documento, pero sin la caja de color CVSSv3 y con la escala nativa de
+        SonarQube, para que no se lean como vulnerabilidades.
+        """
+        quality = getattr(self, "quality", []) or []
+        el = [
+            CondPageBreak(SECTION_MIN_SPACE),
+            Paragraph("5. Calidad de código (informativo, no cuenta para el "
+                      "veredicto)", self.styles["SMH1"]),
+            Paragraph(
+                "Esta sección reúne los <b>bugs</b> y <b>code smells</b> que "
+                "detecta SonarQube. Son problemas de limpieza, fiabilidad y "
+                "mantenibilidad del código (Clean Code): <b>no son vulnerabilidades "
+                "de seguridad</b>, no figuran en las tablas CVSSv3 de las secciones "
+                "2 y 3 y no influyen en el veredicto. Se entregan completos para su "
+                "corrección progresiva por el equipo de desarrollo. La severidad "
+                "usa la escala propia de SonarQube (Bloqueante, Alta, Media, Baja, "
+                "Informativa), distinta de la escala CVSSv3 institucional.",
+                self.styles["SMBody"],
+            ),
+        ]
+        if not quality:
+            el.append(Paragraph("Sin hallazgos de calidad de código.",
+                                self.styles["SMBody"]))
+            return el
+
+        # Resumen por tipo y severidad
+        counts = {}
+        for f in quality:
+            counts.setdefault(f["kind"], dict.fromkeys(QUALITY_SEV_ORDER, 0))
+            counts[f["kind"]][self._quality_sev(f.get("severity"))] += 1
+        head = ["Tipo"] + [QUALITY_SEV_ES[s] for s in QUALITY_SEV_ORDER] + ["Total"]
+        rows = [self._head_cells(head)]
+        for kind in sorted(counts):
+            row = counts[kind]
+            rows.append([self.cell(kind)] + [self.cell(row[s]) for s in QUALITY_SEV_ORDER]
+                        + [self.cell(sum(row.values()))])
+        t = Table(rows, colWidths=[1.0 * inch] + [0.95 * inch] * 5 + [0.75 * inch],
+                  repeatRows=1)
+        t.setStyle(self._table_style())
+        el.append(self.spaced(t, after=0))
+        el.append(self.caption(
+            "Tabla 3 — Calidad de código por tipo y severidad SonarQube"
+        ))
+
+        # Listado completo, ordenado por severidad y archivo
+        order = {s: i for i, s in enumerate(QUALITY_SEV_ORDER)}
+        quality = sorted(quality, key=lambda f: (order[self._quality_sev(f.get("severity"))],
+                                                 f.get("file", ""), str(f.get("line", ""))))
+        rows = [self._head_cells(["#", "Tipo", "Severidad", "Regla", "Ubicación",
+                                  "Descripción"])]
+        for idx, f in enumerate(quality, start=1):
+            rows.append([
+                self.cell(idx), self.cell(f.get("kind", "")),
+                self.cell(QUALITY_SEV_ES[self._quality_sev(f.get("severity"))]),
+                self.cell(f.get("rule", ""), mono=True),
+                self.cell(f.get("location", ""), mono=True),
+                self.cell(f.get("description", "")),
+            ])
+        t = Table(rows, colWidths=[0.4 * inch, 0.7 * inch, 0.95 * inch, 0.85 * inch,
+                                   1.7 * inch, 1.9 * inch], repeatRows=1)
+        t.setStyle(self._table_style())
+        el.append(self.spaced(t))
+        return el
+
     def finding_detail_blocks(self, finding):
         blocks = [
+            ("Clasificación", finding.get("clasificacion", ""), False),
             ("Tipo", finding.get("kind", ""), False),
             ("Regla", finding.get("rule", ""), True),
             ("Archivo", finding.get("file", ""), True),
