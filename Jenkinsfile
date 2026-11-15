@@ -976,6 +976,12 @@ docker_scan() {
                             # devsecops/** se excluye porque en los repos esa carpeta
                             # contiene el código de GitHub Actions, que no se analiza.
                             #
+                            # El analizador de JS/TS corre en un proceso Node aparte. En proyectos
+                            # grandes (SimonMobility.App.Front, ~144k lineas) necesita >1,3 GB; con
+                            # un tope de contenedor insuficiente el kernel lo mata y el scanner falla
+                            # con "Connection refused" (gRPC) tras varios minutos. maxspace lo acota
+                            # a 3 GB para que quepa en el limite de memoria de Jenkins (6 GB).
+                            #
                             # La cobertura no aplica en la empresa (no se ejecutan
                             # pruebas unitarias) y se desactiva en el servidor con
                             # sonar.coverage.exclusions; aquí no se importa nada.
@@ -987,6 +993,7 @@ docker_scan() {
                                 -Dsonar.sources=. \
                                 -Dsonar.sourceEncoding=UTF-8 \
                                 -Dsonar.scm.provider=git \
+                                -Dsonar.javascript.node.maxspace=3072 \
                                 -Dsonar.exclusions="devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/venv/**,**/site-packages/**,**/__pycache__/**,**/.next/**,**/obj/**,**/dist/**,**/target/**,**/build/**,**/*.min.js,**/*.min.css,**/coverage/**,**/*.exe,**/__debug_bin*" \
                                 -Dsonar.qualitygate.wait=false 2>&1 | tail -20
 
