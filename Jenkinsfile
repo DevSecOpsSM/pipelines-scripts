@@ -87,6 +87,11 @@ pipeline {
                         script: "basename -s .git '${params.REPO_URL}'",
                         returnStdout: true).trim()
                     env.SRC_DIR    = "${WORKSPACE}/src"
+                    // Los parametros se exportan de forma explicita: en los bloques sh
+                    // llegaban vacios y los reportes salian con "rama N/D" y URL
+                    // "No informada" (el stage inicial si los veia por params.*).
+                    env.REPO_URL    = params.REPO_URL
+                    env.BRANCH_NAME = params.BRANCH_NAME
                     env.SONAR_PROJECT_KEY =
                         "${env.REPO_NAME}${params.SONAR_PROJECT_KEY_SUFFIX}"
 

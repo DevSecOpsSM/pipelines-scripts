@@ -169,7 +169,9 @@ def fetch_consolidated(sonar_url, token, project_key):
     while hs_page <= 20:
         payload = _api_get(
             sonar_url, token,
-            f"hotspots/search?projectKey={project_key}&status=TO_REVIEW"
+            # SonarQube 26.11 eliminó el parámetro projectKey de hotspots/search
+            # (responde 400); el vigente es "project".
+            f"hotspots/search?project={project_key}&status=TO_REVIEW"
             f"&ps=500&p={hs_page}",
             {"hotspots": []},
             critical=True,
