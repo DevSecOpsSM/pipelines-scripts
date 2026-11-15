@@ -47,7 +47,7 @@ from sm_report_style import (
 # plano y sin los colores de la tabla CVSSv3, para que no se confunda con la
 # severidad de una vulnerabilidad.
 QUALITY_SEV_ORDER = ["BLOCKER", "HIGH", "MEDIUM", "LOW", "INFO"]
-QUALITY_SEV_ES = {"BLOCKER": "Bloqueante", "HIGH": "Alta", "MEDIUM": "Media",
+QUALITY_SEV_ES = {"BLOCKER": "Crítica", "HIGH": "Alta", "MEDIUM": "Media",
                   "LOW": "Baja", "INFO": "Informativa"}
 _CLASSIC_TO_IMPACT = {"CRITICAL": "HIGH", "MAJOR": "MEDIUM", "MINOR": "LOW"}
 
@@ -504,8 +504,8 @@ class SonarQubeReport(SMReportBase):
                 "de seguridad</b>, no figuran en las tablas CVSSv3 de las secciones "
                 "2 y 3 y no influyen en el veredicto. Se entregan completos para su "
                 "corrección progresiva por el equipo de desarrollo. La severidad "
-                "usa la escala propia de SonarQube (Bloqueante, Alta, Media, Baja, "
-                "Informativa), distinta de la escala CVSSv3 institucional.",
+                "usa los niveles de SonarQube (Crítica, Alta, Media, Baja, "
+                "Informativa), no los rangos CVSSv3 institucionales.",
                 self.styles["SMBody"],
             ),
         ]
