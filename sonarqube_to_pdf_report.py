@@ -473,7 +473,7 @@ class SonarQubeReport(SMReportBase):
 
     def toc_entries(self):
         return super().toc_entries() + [
-            "5. Calidad de código (informativo, no cuenta para el veredicto)",
+            "5. Calidad de código",
         ]
 
     @staticmethod
@@ -496,8 +496,7 @@ class SonarQubeReport(SMReportBase):
         quality = getattr(self, "quality", []) or []
         el = [
             CondPageBreak(SECTION_MIN_SPACE),
-            Paragraph("5. Calidad de código (informativo, no cuenta para el "
-                      "veredicto)", self.styles["SMH1"]),
+            Paragraph("5. Calidad de código", self.styles["SMH1"]),
             Paragraph(
                 "Esta sección reúne los <b>bugs</b> y <b>code smells</b> que "
                 "detecta SonarQube. Son problemas de limpieza, fiabilidad y "
