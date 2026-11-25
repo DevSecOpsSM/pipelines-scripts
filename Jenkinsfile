@@ -852,6 +852,30 @@ docker_scan() {
                                      "Jenkins (${e.message}). Se usará la última versión."
                             }
                         }
+
+                        // La clave del proyecto se resuelve contra el servidor SIN distinguir
+                        // mayúsculas. SonarQube no admite dos claves que solo difieran en ellas
+                        // ("A similar key already exists") y otra pipeline (GitHub Actions) puede
+                        // haber creado el proyecto como "LP-back-api" mientras aquí se deriva
+                        // "lp-back-api" del nombre del repositorio: los tres intentos fallaban y
+                        // el reporte salía NO EVALUADO. Si ya existe una clave equivalente se usa
+                        // esa, y Jenkins y Actions publican en el mismo proyecto (la clave se
+                        // actualiza en env para las etapas siguientes). El token viaja por stdin
+                        // (curl -K -) y no como argumento visible en la lista de procesos.
+                        def claveReal = sh(returnStdout: true, script: '''
+                            set +e
+                            printf 'user = "%s:"\\n' "${SONAR_TOKEN}" \\
+                              | curl -s --max-time 20 -K - \\
+                                  "${SONAR_HOST_URL_LOCAL}/api/projects/search?ps=500&q=${SONAR_PROJECT_KEY}" \\
+                              | "${WORKSPACE}/tools/jq" -r --arg k "${SONAR_PROJECT_KEY}" \\
+                                  '[.components[]? | select((.key | ascii_downcase) == ($k | ascii_downcase)) | .key][0] // empty' 2>/dev/null
+                            exit 0
+                        ''').trim()
+                        if (claveReal && claveReal != env.SONAR_PROJECT_KEY) {
+                            echo "Clave de SonarQube ajustada a la ya existente: " +
+                                 "${env.SONAR_PROJECT_KEY} -> ${claveReal}"
+                            env.SONAR_PROJECT_KEY = claveReal
+                        }
                     }
                     sh '''
                         set +e
