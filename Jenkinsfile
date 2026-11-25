@@ -59,6 +59,9 @@ pipeline {
         CHECKOV_VERSION   = '3.2.334'
         HADOLINT_VERSION  = 'v2.12.0'
         SEMGREP_VERSION   = '1.97.0'
+        // SDK con el que se compilan los repos .NET para el análisis de Sonar. El 10.0
+        // compila también proyectos net6.0/net8.0 (los paquetes de referencia se bajan de NuGet).
+        DOTNET_SDK_VERSION = '10.0'
         DC_VERSION        = '11.1.0'
         JQ_VERSION        = 'jq-1.7.1'
 
@@ -281,6 +284,47 @@ docker_scan() {
 }
 '''
                 sh 'mkdir -p tools/empty_out && chmod +x tools/dockerscan.sh'
+
+                // ── Análisis de SonarQube para repositorios .NET ─────────────
+                // El scanner genérico NO analiza C#: sin compilar solo ve el Dockerfile
+                // (LP-back-api: 16 líneas en vez de 13.364). El análisis de C# exige
+                // SonarScanner for .NET: begin → build → end. Se ejecuta dentro del
+                // contenedor del SDK de .NET (la EC2 no necesita .NET instalado) y este
+                // script es lo que corre allí. Si falla ANTES de 'end' no se publica nada:
+                // un análisis a medias no sobrescribe el bueno.
+                writeFile file: 'tools/dotnet_scan.sh', text: '''#!/bin/bash
+# Variables: SONAR_KEY, SONAR_VERSION, SONAR_URL, SONAR_TOKEN, SONAR_EXCL
+# Salidas: 90 sin /scan | 91 no instala el scanner | 92 begin fallo (servidor/token)
+#          93 restore fallo | 94 build fallo | 95 end fallo | 96 sin .sln ni .csproj
+set -u
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1 DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1
+export PATH="$PATH:/root/.dotnet/tools"
+cd /scan || exit 90
+echo "[dotnet] SDK $(dotnet --version)"
+
+# Objetivo de compilación: la solución de menor profundidad; si no hay .sln, el .csproj de menor profundidad.
+pick() { find . -type f -name "$1" -not -path '*/node_modules/*' -not -path './.git/*' 2>/dev/null | awk -F/ '{print NF" "$0}' | sort -n | head -1 | cut -d' ' -f2-; }
+TARGET=$(pick '*.sln')
+[ -n "$TARGET" ] || TARGET=$(pick '*.csproj')
+[ -n "$TARGET" ] || { echo "[dotnet] ERROR: no hay .sln ni .csproj"; exit 96; }
+echo "[dotnet] objetivo de compilacion: $TARGET"
+
+echo "[dotnet] instalando dotnet-sonarscanner..."
+dotnet tool install --global dotnet-sonarscanner > /tmp/tool.log 2>&1 || { tail -5 /tmp/tool.log; exit 91; }
+
+dotnet sonarscanner begin /k:"$SONAR_KEY" /n:"$SONAR_KEY" /v:"$SONAR_VERSION" /d:sonar.host.url="$SONAR_URL" /d:sonar.token="$SONAR_TOKEN" /d:sonar.exclusions="$SONAR_EXCL" || exit 92
+
+echo "[dotnet] restore..."
+dotnet restore "$TARGET" -v minimal || exit 93
+echo "[dotnet] build..."
+dotnet build "$TARGET" -c Release --no-restore -v minimal || exit 94
+
+echo "[dotnet] end (sube el analisis)..."
+dotnet sonarscanner end /d:sonar.token="$SONAR_TOKEN" || exit 95
+echo "[dotnet] OK"
+exit 0
+'''
+                sh 'chmod +x tools/dotnet_scan.sh'
             }
         }
 
@@ -949,7 +993,7 @@ docker_scan() {
                         # normal, típicamente tras una actualización pendiente de migrar
                         # la base de datos. api/system/status responde en TODOS los
                         # modos y dice exactamente cuál es.
-                        rm -f "${WORKSPACE}/.sonar_scan_ok" "${WORKSPACE}/.sonar_server_status"
+                        rm -f "${WORKSPACE}/.sonar_scan_ok" "${WORKSPACE}/.sonar_server_status" "${WORKSPACE}/.sonar_skip_reason"
                         SQ_STATUS=""
                         SQ_DEADLINE=$(( $(date +%s) + SONAR_WAIT_SECONDS ))
                         while :; do
@@ -989,10 +1033,69 @@ docker_scan() {
                                 ;;
                         esac
 
+                        # Repositorios .NET: el scanner genérico NO analiza C# (solo ve el
+                        # Dockerfile y deja unas 16 líneas) y, publicado en un proyecto que ya
+                        # tiene un análisis bueno, lo SOBRESCRIBE con un resultado vacío:
+                        # LP-back-api pasó de 13.364 líneas y 492 hallazgos a 16 y 0 el
+                        # 25-nov-2026. Para estos repos se usa SonarScanner for .NET
+                        # (begin, build, end) dentro del contenedor del SDK de .NET, en la
+                        # misma red que SonarQube (shared-net). Nunca se usa el genérico.
+                        # (grep con [.] y sin barra invertida: choca con el escapado de Groovy.)
+                        ES_DOTNET=$(cd "${SRC_DIR}" && find . -maxdepth 6 -type f -not -path './.git/*' -not -path './node_modules/*' 2>/dev/null | grep -iE '[.](sln|csproj)$' | head -1)
+                        if [ -n "$ES_DOTNET" ] && [ "$SQ_STATUS" = "UP" ]; then
+                            echo "Repositorio .NET detectado (${ES_DOTNET}): análisis con SonarScanner for .NET en contenedor."
+                            DN_IMAGE="mcr.microsoft.com/dotnet/sdk:${DOTNET_SDK_VERSION}"
+                            DN_RC=99
+                            if ! docker image inspect "$DN_IMAGE" >/dev/null 2>&1; then
+                                echo "[dotnet] Descargando $DN_IMAGE ..."
+                                docker pull "$DN_IMAGE" 2>&1 | tail -2
+                            fi
+                            # El token va por --env-file (archivo 600, borrado al crear el contenedor):
+                            # en argumentos de docker quedaría visible en la lista de procesos.
+                            DN_ENV="${WORKSPACE}/tools/dotnet.env"
+                            ( umask 077; printf '%s\n' "SONAR_TOKEN=${SONAR_TOKEN}" "SONAR_KEY=${SONAR_PROJECT_KEY}" "SONAR_VERSION=${BUILD_NUMBER}" "SONAR_URL=${SONAR_HOST_URL_LOCAL}" "SONAR_EXCL=devsecops/**,Jenkinsfile,**/.github/**,**/node_modules/**,**/vendor/**,**/.venv/**,**/venv/**,**/site-packages/**,**/__pycache__/**,**/.next/**,**/dist/**,**/coverage/**,**/*.min.js,**/*.min.css" > "$DN_ENV" )
+                            CID=$(docker create --network shared-net --memory 4g --memory-swap 4g --env-file "$DN_ENV" "$DN_IMAGE" bash /dotnet_scan.sh 2>&1)
+                            rm -f "$DN_ENV"
+                            case "$CID" in
+                                *[!0-9a-f]*|"")
+                                    echo "[dotnet] ERROR al crear el contenedor:"; echo "$CID" | tail -3 ;;
+                                *)
+                                    # Sin barra final: docker CREA /scan (ver tools/dockerscan.sh).
+                                    docker cp "${SRC_DIR}" "$CID:/scan" >/dev/null 2>&1
+                                    docker cp "${WORKSPACE}/tools/dotnet_scan.sh" "$CID:/dotnet_scan.sh" >/dev/null 2>&1
+                                    docker start -a "$CID" > "${WORKSPACE}/dotnet-scan.log" 2>&1
+                                    DN_RC=$?
+                                    tail -40 "${WORKSPACE}/dotnet-scan.log"
+                                    mkdir -p "${SRC_DIR}/.scannerwork"
+                                    docker cp "$CID:/scan/.sonarqube/out/.sonar/report-task.txt" "${SRC_DIR}/.scannerwork/report-task.txt" >/dev/null 2>&1
+                                    docker rm -v "$CID" >/dev/null 2>&1
+                                    rm -f "${WORKSPACE}/dotnet-scan.log" ;;
+                            esac
+                            if [ "$DN_RC" = "0" ] && [ -f "${SRC_DIR}/.scannerwork/report-task.txt" ]; then
+                                echo "OK" > "${WORKSPACE}/.sonar_scan_ok"
+                                echo "SonarQube (.NET): análisis publicado."
+                            else
+                                case "$DN_RC" in
+                                    91) DN_MOTIVO="no se pudo instalar dotnet-sonarscanner (sin acceso a NuGet)" ;;
+                                    92) DN_MOTIVO="SonarQube rechazo el inicio del analisis (servidor o token)" ;;
+                                    93) DN_MOTIVO="fallo la restauracion de paquetes NuGet del repositorio" ;;
+                                    94) DN_MOTIVO="fallo la compilacion del repositorio (el analisis de C# necesita compilar)" ;;
+                                    95) DN_MOTIVO="fallo el envio del analisis a SonarQube" ;;
+                                    96) DN_MOTIVO="no se encontro ninguna solucion .sln ni proyecto .csproj" ;;
+                                    *)  DN_MOTIVO="el contenedor de analisis termino con codigo ${DN_RC}" ;;
+                                esac
+                                printf '%s' "analisis .NET no completado: ${DN_MOTIVO}" > "${WORKSPACE}/.sonar_skip_reason"
+                                echo "ERROR: análisis .NET no completado (${DN_MOTIVO}). No se publica nada en SonarQube."
+                            fi
+                        fi
+
                         INTENTO=1
                         # Con el servidor fuera de servicio los reintentos no sirven:
                         # fallarían igual, tres veces, con veinte segundos entre cada una.
                         [ "$SQ_STATUS" = "UP" ] || INTENTO=4
+                        [ ! -f "${WORKSPACE}/.sonar_skip_reason" ] || INTENTO=4
+                        # Un repo .NET nunca pasa por el scanner genérico (ya se analizó arriba).
+                        [ -z "$ES_DOTNET" ] || INTENTO=4
                         while [ "$INTENTO" -le 3 ]; do
                             echo "── SonarQube: intento ${INTENTO} de 3 ──"
                             rm -rf .scannerwork
@@ -1038,7 +1141,7 @@ docker_scan() {
                             [ "$INTENTO" -le 3 ] && sleep 20
                         done
 
-                        if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ] && [ "$SQ_STATUS" = "UP" ]; then
+                        if [ ! -f "${WORKSPACE}/.sonar_scan_ok" ] && [ "$SQ_STATUS" = "UP" ] && [ ! -f "${WORKSPACE}/.sonar_skip_reason" ]; then
                             echo "ERROR: el escaneo de SonarQube no se completó tras 3 intentos."
                         fi
                         exit 0
@@ -1099,7 +1202,9 @@ docker_scan() {
                             # El motivo distingue un servidor caído o a medio actualizar
                             # de un análisis que el Compute Engine no llegó a procesar.
                             SQ_SERVER=$(cat "${WORKSPACE}/.sonar_server_status" 2>/dev/null)
-                            if [ -n "$SQ_SERVER" ] && [ "$SQ_SERVER" != "UP" ]; then
+                            if [ -s "${WORKSPACE}/.sonar_skip_reason" ]; then
+                                MOTIVO="$(cat "${WORKSPACE}/.sonar_skip_reason")"
+                            elif [ -n "$SQ_SERVER" ] && [ "$SQ_SERVER" != "UP" ]; then
                                 MOTIVO="el servidor SonarQube no estaba operativo, estado: ${SQ_SERVER}"
                             else
                                 MOTIVO="estado del Compute Engine: ${CE_STATUS}"
