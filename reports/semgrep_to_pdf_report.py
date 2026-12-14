@@ -108,27 +108,20 @@ class SemgrepReport(SMReportBase):
             if owasp:
                 by_owasp[owasp] += 1
 
-        # Los errores de análisis de Semgrep se reportan como informativos:
-        # indican archivos que el motor no pudo procesar (cobertura incompleta).
+        # Los errores de análisis de Semgrep (archivos que no pudo procesar del todo)
+        # NO son hallazgos: contarlos como BAJA inflaba el umbral de bajas con avisos de
+        # lectura de scripts .sh. Se conservan en las estadísticas como cobertura parcial.
+        partial = defaultdict(int)
         for error in data.get("errors", []) or []:
-            message = error.get("message") or error.get("long_msg") or str(error)
-            self.findings.append({
-                "severity": "INFO",
-                "rule": f"semgrep-error:{error.get('type', 'desconocido')}",
-                "location": error.get("path", "N/D"),
-                "file": error.get("path", ""),
-                "description": (
-                    f"Semgrep no pudo analizar completamente este elemento: {message}. "
-                    f"Implica cobertura parcial en el archivo indicado."
-                ),
-                "category": "Error de análisis",
-            })
+            partial[error.get("path", "N/D")] += 1
 
         self.extra_stats = {
             "Hallazgos por regla": dict(by_rule),
             "Hallazgos por archivo": dict(by_file),
             "Hallazgos por categoría OWASP": dict(by_owasp),
         }
+        if partial:
+            self.extra_stats["Archivos con análisis parcial (cobertura incompleta, no son hallazgos)"] = dict(partial)
 
     def finding_detail_blocks(self, finding):
         blocks = [

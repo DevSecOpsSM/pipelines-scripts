@@ -6,7 +6,8 @@ quality_gate_consolidator.py — Quality Gate consolidado CVSSv3 · Simón Movil
 
 Sustituye los quality gates independientes por herramienta (que aplicaban
 criterios distintos entre sí) por UN solo veredicto basado en la tabla CVSSv3
-institucional, idéntica a la que aplica el pipeline de GitHub Actions.
+institucional. Es el MISMO script que ejecutan Jenkins y GitHub Actions, de modo
+que ambos pipelines emiten siempre el mismo veredicto para los mismos hallazgos.
 
     Severidad   CVSSv3        SLA                    Umbral de bloqueo
     ─────────── ───────────── ────────────────────── ─────────────────
@@ -32,7 +33,10 @@ import json
 import os
 import sys
 
-from sm_findings_loader import aggregate, load_all
+# Los módulos de lectura de hallazgos viven en ../reports (mismos parsers que los PDF).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reports"))
+
+from sm_findings_loader import aggregate, load_all, read_engine_manifest  # noqa: E402
 from sm_report_style import CVSS_TABLE, SEV_LABEL_ES, SEV_ORDER
 
 # Fuerza UTF-8 en la consola de Jenkins para no romper con acentos ni símbolos.
@@ -137,6 +141,36 @@ def render_log(results, totals, blocked, reasons, repo, branch, build):
     print()
 
 
+def write_markdown(path, results, totals, blocked, reasons, args, not_applicable):
+    """Resumen en Markdown con el mismo contenido que el log."""
+    icon = "⛔ BLOQUEADO" if blocked else "✅ APROBADO"
+    lines = [f"## Quality Gate · {icon}", "",
+             f"**Repositorio:** `{args.repo}` · **Rama:** `{args.branch}` · "
+             f"**Ejecución:** #{args.build}", ""]
+    if blocked:
+        lines += [f"**Motivo:** {', '.join(reasons)}", ""]
+    lines += ["| Herramienta | Crítica | Alta | Media | Baja | Info | Total | Estado |",
+              "|---|---:|---:|---:|---:|---:|---:|---|"]
+    for e in results:
+        c = e["counts"]
+        estado = (f"NO EVALUADO ({e['error']})" if e["error"]
+                  else ("sin hallazgos" if e["total"] == 0 else "con hallazgos"))
+        lines.append(f"| {e['tool']} | {c['CRITICAL']} | {c['HIGH']} | {c['MEDIUM']} | "
+                     f"{c['LOW']} | {c['INFO'] + c['UNKNOWN']} | {e['total']} | {estado} |")
+    lines.append(f"| **Total** | {totals['CRITICAL']} | {totals['HIGH']} | "
+                 f"{totals['MEDIUM']} | {totals['LOW']} | "
+                 f"{totals['INFO'] + totals['UNKNOWN']} | {sum(totals.values())} | |")
+    lines += ["", "| Severidad | Detectadas | Umbral de bloqueo | SLA |", "|---|---:|---:|---|"]
+    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]:
+        threshold, _, sla = CVSS_TABLE[sev]
+        lines.append(f"| {SEV_LABEL_ES[sev]} | {totals.get(sev, 0)} | > {threshold} | {sla} |")
+    if not_applicable:
+        lines += ["", "Motores que no aplican a este repositorio: " + ", ".join(not_applicable)]
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Quality Gate consolidado CVSSv3")
     parser.add_argument("--reports-dir", required=True,
@@ -150,6 +184,8 @@ def main():
                         help="Checkout del repositorio (para clasificar Gitleaks)")
     parser.add_argument("--json-out", default="",
                         help="Ruta del veredicto en JSON (opcional)")
+    parser.add_argument("--summary-out", default="",
+                        help="Resumen en Markdown (Step Summary de Actions / comentario de PR)")
     parser.add_argument("--fail-on-block", action="store_true",
                         help="Salir con código 1 si el gate bloquea")
     args = parser.parse_args()
@@ -171,6 +207,13 @@ def main():
 
     render_log(results, totals, blocked, reasons, args.repo, args.branch, args.build)
 
+    manifest = read_engine_manifest(args.reports_dir) or {}
+    not_applicable = sorted(k for k, (st, _) in manifest.items() if st == "skipped")
+
+    if args.summary_out:
+        write_markdown(args.summary_out, results, totals, blocked, reasons,
+                       args, not_applicable)
+
     if args.json_out:
         verdict = {
             "repo": args.repo,
@@ -191,6 +234,7 @@ def main():
                 }
                 for s in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]
             },
+            "motores_no_aplicables": not_applicable,
             "tools": [
                 {
                     "tool": e["tool"],

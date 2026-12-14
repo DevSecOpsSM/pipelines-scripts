@@ -598,7 +598,10 @@ def main():
     parser.add_argument("--project-key", default="")
     parser.add_argument("--json-out", default="")
     parser.add_argument("--json-in", default="")
-    parser.add_argument("--pdf-out", required=True)
+    parser.add_argument("--pdf-out", default="")
+    parser.add_argument("--json-only", action="store_true",
+                        help="Solo descarga y guarda el JSON; el PDF lo genera "
+                             "batch_generate_reports.py")
     parser.add_argument("--repo", default="")
     parser.add_argument("--branch", default="")
     parser.add_argument("--build", default="0")
@@ -620,11 +623,17 @@ def main():
               f"({len(consolidated.get('issues', []))} issues, "
               f"{len(consolidated.get('hotspots', []))} hotspots)")
         json_path = args.json_out
+        if args.json_only:
+            return
     else:
         json_path = args.json_in
         if not json_path:
             print("[SonarQube] El modo file requiere --json-in")
             sys.exit(0)
+
+    if not args.pdf_out:
+        print("[SonarQube] Falta --pdf-out (o use --json-only con --mode api)")
+        sys.exit(0)
 
     SonarQubeReport(
         json_path, args.pdf_out,
