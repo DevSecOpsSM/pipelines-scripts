@@ -110,8 +110,8 @@ def main():
 
         if manifest.get(file_key, ("",))[0] == "skipped" or (
                 manifest and file_key not in manifest):
-            print(f"  [NO APLICA] {cls.TOOL_NAME:<26} "
-                  f"{manifest[file_key][1] or 'el repositorio no lo requiere'}")
+            why = manifest.get(file_key, ("", ""))[1] or "no se ejecutó en esta corrida"
+            print(f"  [NO APLICA] {cls.TOOL_NAME:<26} {why}")
             skipped += 1
             continue
 

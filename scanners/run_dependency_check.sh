@@ -5,6 +5,12 @@
 . "$(dirname "$0")/lib.sh"
 sm_begin Dependency_Check "el repositorio no tiene proyectos Java ni .NET" || exit 0
 
+if [ -z "${NVD_API_KEY:-}" ]; then
+    # Sin llave, la descarga de la base NVD tarda horas y termina fallando: se corta aquí.
+    SM_FAIL_REASON="falta NVD_API_KEY: Dependency-Check no puede actualizar la base NVD sin llave"
+    sm_end
+    exit 0
+fi
 docker volume create owasp_db_data >/dev/null 2>&1
 ARGS="--scan /scan --exclude **/devsecops/** --exclude **/.github/** --exclude **/node_modules/** \
  --exclude **/vendor/** --exclude **/dist/** --exclude **/build/** --exclude **/target/**"
