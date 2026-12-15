@@ -16,6 +16,7 @@ sm_top_files() {
 
 # Imprime el resumen de un log de Maven: módulos correctos / fallidos / omitidos.
 sm_mvn_summary() {
+    grep -q "Reactor Summary" "$1" || { grep -q "BUILD SUCCESS" "$1" && sm_log "Maven: proyecto de un solo módulo, resuelto"; return 0; }
     OKM=$(grep -cE "SUCCESS \[" "$1"); FLM=$(grep -cE "FAILURE \[" "$1"); SKM=$(grep -cE "SKIPPED" "$1")
     sm_log "Maven: $OKM módulo(s) correcto(s), $FLM fallido(s), $SKM omitido(s)"
     [ "$FLM" -gt 0 ] || [ "$SKM" -gt 0 ] && sm_log "ADVERTENCIA: cobertura parcial; los módulos fallidos dependen de otros del mismo repo o de repositorios privados"
