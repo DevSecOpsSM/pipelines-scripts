@@ -174,6 +174,11 @@ docker_scan() {
         docker rm -v "$CID" >/dev/null 2>&1; return 1
     fi
     docker cp "$TOOLS_DIR/empty_out" "$CID:$CONT_OUT" >/dev/null 2>&1
+    # DS_EXTRA_CP="<dir-host>:<ruta-contenedor>": copia una carpeta adicional (p. ej. dependencias resueltas).
+    if [ -n "${DS_EXTRA_CP:-}" ]; then
+        docker cp "${DS_EXTRA_CP%%:*}" "$CID:${DS_EXTRA_CP#*:}" >/dev/null 2>&1 \
+            || sm_log "ADVERTENCIA: no se pudo copiar ${DS_EXTRA_CP%%:*} al contenedor"
+    fi
     docker start -a "$CID" 2>&1
     RC=$?
     CP_ERR=$(docker cp "$CID:$CONT_OUT/." "$HOST_OUT/" 2>&1)
