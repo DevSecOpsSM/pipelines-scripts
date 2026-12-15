@@ -12,6 +12,9 @@ if [ -z "${NVD_API_KEY:-}" ]; then
     exit 0
 fi
 docker volume create owasp_db_data >/dev/null 2>&1
+# Si hay repositorio de semilla (Actions lo exporta), un volumen vacío se rellena con la base
+# NVD diaria y la actualización posterior es incremental. Jenkins conserva su volumen: no cambia.
+[ -n "${SM_NVD_SEED_REPO:-}" ] && sh "$(dirname "$0")/nvd_seed.sh" owasp_db_data "$SM_NVD_SEED_REPO" "$DC_VERSION"
 ARGS="--scan /scan --exclude **/devsecops/** --exclude **/.github/** --exclude **/node_modules/** \
  --exclude **/vendor/** --exclude **/dist/** --exclude **/build/** --exclude **/target/**"
 NVD=""
