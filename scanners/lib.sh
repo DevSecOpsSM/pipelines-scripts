@@ -29,6 +29,9 @@ JSON_DIR="$OUT_BASE/${REPO_NAME}_Json_${DOC_CODE}"
 SARIF_DIR="$OUT_BASE/${REPO_NAME}_Sarif_${DOC_CODE}"
 TAB="$(printf '\t')"
 mkdir -p "$JSON_DIR" "$SARIF_DIR" "$OUT_BASE/.run" "$TOOLS_DIR/empty_out" "$WORK_DIR/out"
+# /out se crea en el contenedor con el dueño y modo de esta carpeta (docker cp). Las imágenes que no corren
+# como root (Dependency-Check, uid 1000) necesitan poder escribir ahí aunque el runner use otro uid.
+chmod 777 "$TOOLS_DIR/empty_out" 2>/dev/null
 
 # Rutas que no son código de la aplicación. UNA sola lista para todos los motores.
 #   devsecops/   en estos repos contiene código de GitHub Actions (no se analiza)
