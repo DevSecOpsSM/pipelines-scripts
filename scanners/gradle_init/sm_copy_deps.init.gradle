@@ -8,7 +8,7 @@ allprojects {
             def c = project.configurations.findByName("runtimeClasspath")
             if (c != null && c.canBeResolved) {
                 c.resolvedConfiguration.lenientConfiguration.artifacts.each { a ->
-                    if (a.file.name.endsWith(".jar")) {
+                    if (a.file.name.endsWith(".jar") && a.file.exists()) {   // los jars de módulos hermanos no están construidos
                         java.nio.file.Files.copy(a.file.toPath(), new File(out, a.file.name).toPath(),
                                 java.nio.file.StandardCopyOption.REPLACE_EXISTING)
                     }
