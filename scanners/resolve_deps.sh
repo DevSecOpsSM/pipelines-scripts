@@ -60,7 +60,7 @@ sm_resolve_deps() {
             IMG="${GRADLE_IMAGE_BASE:-gradle:8.10.2-jdk}$JDK"
             sm_log "Gradle: resolviendo con $IMG en ${GD:-.} (wrapper ${WV:-ninguno})"
             DS_EXTRA_CP="$SM_ROOT/scanners/gradle_init:/sm_init" SCAN_MEM=3g docker_scan "$IMG" "$DEPS_DIR" /deps \
-                sh -c "cd /scan/${GD:-.} && if [ -f ./gradlew ]; then chmod +x ./gradlew; B=./gradlew; else B=gradle; fi; \
+                sh -c "cd /scan/${GD:-.} && if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then chmod +x ./gradlew; B=./gradlew; else B=gradle; fi; \
                        timeout $TMO \$B -I /sm_init/sm_copy_deps.init.gradle smCopyDeps --continue --no-daemon -q" \
                 > "$WORK_DIR/gradle.log" 2>&1
             grep -E "FAILURE|What went wrong|Could not" "$WORK_DIR/gradle.log" | head -3 | cut -c1-200
