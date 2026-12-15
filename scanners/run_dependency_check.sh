@@ -60,7 +60,7 @@ set -f
 # shellcheck disable=SC2086
 docker_scan "owasp/dependency-check:${DC_VERSION}" "$W" /out $ARGS \
     --format JSON --format SARIF --out /out --project "$REPO_NAME" $NVD \
-    --disableAssembly --disableOssIndex --failOnCVSS 11 2>&1 | tail -12
+    --disableAssembly --disableOssIndex --disableCentral --failOnCVSS 11 2>&1 | tail -12
 set +f
 unset DS_FLAGS SCAN_MEM DS_EXTRA_CP
 rm -rf "$DEPS_DIR"
