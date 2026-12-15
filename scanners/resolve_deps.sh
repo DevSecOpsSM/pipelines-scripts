@@ -63,7 +63,7 @@ sm_resolve_deps() {
                 sh -c "cd /scan/${GD:-.} && if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then chmod +x ./gradlew; B=./gradlew; else B=gradle; fi; \
                        timeout $TMO \$B -I /sm_init/sm_copy_deps.init.gradle smCopyDeps --continue --no-daemon -q" \
                 > "$WORK_DIR/gradle.log" 2>&1
-            grep -E "FAILURE|What went wrong|Could not" "$WORK_DIR/gradle.log" | head -3 | cut -c1-200
+            grep -A7 "What went wrong" "$WORK_DIR/gradle.log" | head -10 | cut -c1-220; tail -3 "$WORK_DIR/gradle.log" | cut -c1-200
         done
     fi
 
