@@ -58,6 +58,11 @@ sm_resolve_deps() {
             elif [ "$WMAJ" -eq 7 ] || { [ "$WMAJ" -eq 8 ] && [ "$WMIN" -lt 5 ]; }; then JDK=17
             else JDK=21; fi
             IMG="${GRADLE_IMAGE_BASE:-gradle:8.10.2-jdk}$JDK"
+            # Sin gradle-wrapper.jar usamos la imagen con la MISMA versión que pide el proyecto (si existe).
+            WVF=$(grep -oE 'gradle-[0-9]+(\.[0-9]+)+' "$SRC_DIR/${GD:+$GD/}gradle/wrapper/gradle-wrapper.properties" 2>/dev/null | head -1 | sed 's/gradle-//')
+            if [ -n "$WVF" ] && [ ! -f "$SRC_DIR/${GD:+$GD/}gradle/wrapper/gradle-wrapper.jar" ]; then
+                docker pull -q "gradle:${WVF}-jdk$JDK" >/dev/null 2>&1 && IMG="gradle:${WVF}-jdk$JDK"
+            fi
             sm_log "Gradle: resolviendo con $IMG en ${GD:-.} (wrapper ${WV:-ninguno})"
             DS_EXTRA_CP="$SM_ROOT/scanners/gradle_init:/sm_init" SCAN_MEM=3g docker_scan "$IMG" "$DEPS_DIR" /deps \
                 sh -c "cd /scan/${GD:-.} && if [ -f ./gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then chmod +x ./gradlew; B=./gradlew; else B=gradle; fi; \
