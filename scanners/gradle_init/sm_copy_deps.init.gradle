@@ -9,8 +9,11 @@ allprojects {
             if (c != null && c.canBeResolved) {
                 c.resolvedConfiguration.lenientConfiguration.artifacts.each { a ->
                     if (a.file.name.endsWith(".jar") && a.file.exists()) {   // los jars de módulos hermanos no están construidos
-                        java.nio.file.Files.copy(a.file.toPath(), new File(out, a.file.name).toPath(),
-                                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                        def target = new File(out, a.file.name)
+                        // Proyectos en paralelo copian los mismos jars: si ya existe, se omite; cualquier choque se ignora.
+                        if (!target.exists()) {
+                            try { java.nio.file.Files.copy(a.file.toPath(), target.toPath()) } catch (java.io.IOException ignored) { }
+                        }
                     }
                 }
             }
