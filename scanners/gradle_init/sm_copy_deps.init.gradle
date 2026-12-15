@@ -1,0 +1,19 @@
+// Copia a /deps los jars de runtime de cada proyecto Gradle (lo usa resolve_deps.sh).
+// Es "lenient": lo que no se pueda resolver se omite sin tumbar la tarea.
+allprojects {
+    tasks.register("smCopyDeps") {
+        doLast {
+            def out = new File("/deps")
+            out.mkdirs()
+            def c = project.configurations.findByName("runtimeClasspath")
+            if (c != null && c.canBeResolved) {
+                c.resolvedConfiguration.lenientConfiguration.artifacts.each { a ->
+                    if (a.file.name.endsWith(".jar")) {
+                        java.nio.file.Files.copy(a.file.toPath(), new File(out, a.file.name).toPath(),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+            }
+        }
+    }
+}
