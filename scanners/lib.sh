@@ -88,12 +88,17 @@ sm_has_compose() { sm_has 'docker-compose*.y*ml' || sm_has 'compose.y*ml'; }
 # una lista explícita (SM_ENGINES=semgrep,gitleaks) corre lo pedido sin detectar.
 sm_engine_selected() {
     key="$1"
-    case "${SM_ENGINES:-auto}" in
-        auto|"") ;;
-        *) echo ",${SM_ENGINES}," | tr 'A-Z' 'a-z' | grep -q ",$(echo "$key" | tr 'A-Z' 'a-z' | tr '_' '-')," \
-             || echo ",${SM_ENGINES}," | tr 'A-Z' 'a-z' | grep -q ",$(echo "$key" | tr 'A-Z' 'a-z')," \
-             && return 0 || return 1 ;;
-    esac
+    # Lista normalizada: acepta comas y/o un motor por línea, ignora espacios y comentarios (#).
+    # Vacío/auto = todos; todo comentado = ninguno.
+    _raw="${SM_ENGINES:-auto}"
+    _list=$(printf '%s\n' "$_raw" | sed 's/#.*//' | tr 'A-Z' 'a-z' | tr -s ' \t\r\n,' ',' | sed 's/^,//;s/,$//')
+    if [ -z "$(printf '%s' "$_raw" | tr -d ' \t\r\n')" ]; then _list=auto
+    elif [ -z "$_list" ]; then _list=none; fi
+    if [ "$_list" != auto ]; then
+        _k=$(echo "$key" | tr 'A-Z' 'a-z' | tr '_' '-')
+        case ",$_list," in *",$_k,"*) ;; *) return 1 ;; esac
+    fi
+    # Estar en la lista no basta: el motor solo corre si aplica al repo (igual que en Actions).
     case "$key" in
         Semgrep|Gitleaks|Trivy|SonarQube) return 0 ;;
         Dependency_Check) sm_has pom.xml || sm_has 'build.gradle*' || sm_has '*.csproj' \
