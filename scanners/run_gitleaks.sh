@@ -16,13 +16,16 @@ fi
 
 # git dentro del contenedor rechaza un repo de otro usuario ("dubious ownership").
 export DS_FLAGS="-e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=*"
+# Archivos de más de GL_MAXMB MB (logs, volcados, binarios) se omiten: Gitleaks los carga enteros en
+# memoria y un repo con logs de 40-58 MB en el historial lo dejaba sin reporte (OOM / >30 min).
+GL_MAXMB="${SM_GITLEAKS_MAX_MB:-10}"
 IMG="zricethezav/gitleaks:v${GITLEAKS_VERSION}"
 # Sin --redact: el reporte debe decir qué credencial rotar. El JSON y el SARIF del
 # artefacto contienen el secreto en claro; el Excel NUNCA lo copia.
 docker_scan "$IMG" "$W" /out detect --source /scan --config /scan/.sm_gitleaks.toml \
-    --report-format json --report-path /out/gl.json --exit-code 0 2>&1 | tail -6
+    --max-target-megabytes "$GL_MAXMB" --report-format json --report-path /out/gl.json --exit-code 0 2>&1 | tail -6
 docker_scan "$IMG" "$W" /out detect --source /scan --config /scan/.sm_gitleaks.toml \
-    --report-format sarif --report-path /out/gl.sarif --exit-code 0 >/dev/null 2>&1
+    --max-target-megabytes "$GL_MAXMB" --report-format sarif --report-path /out/gl.sarif --exit-code 0 >/dev/null 2>&1
 unset DS_FLAGS
 rm -f "$SRC_DIR/.sm_gitleaks.toml"
 
