@@ -3,6 +3,16 @@
 . "$(dirname "$0")/lib.sh"
 sm_begin KICS "no hay Dockerfile, docker-compose, Kubernetes ni Terraform" || exit 0
 
+# KICS reconoce el Dockerfile por el nombre EXACTO (Dockerfile, Dockerfile.*, *.dockerfile).
+# Un archivo "dockerfile" en minúsculas (o Containerfile) se escaneaba con 0 archivos y
+# salía "sin hallazgos". Se hace una copia temporal con extensión .dockerfile, se escanea
+# y al final se vuelve a poner el nombre original en los reportes y se borra la copia.
+SMK_MAP="$W/kics-copies.map"; : > "$SMK_MAP"
+sm_dockerfiles | while IFS= read -r f; do
+    case "$(basename "$f")" in Dockerfile|Dockerfile.*|*.dockerfile) continue ;; esac
+    cp "$SRC_DIR/$f" "$SRC_DIR/$f.sm.dockerfile" && printf '%s\n' "$f" >> "$SMK_MAP"
+done
+
 EXC="/scan/devsecops,/scan/Jenkinsfile,/scan/.github,/scan/node_modules,/scan/vendor,/scan/dist,/scan/build,/scan/target"
 # KICS no escribe el JSON cuando se piden los tres formatos a la vez: el JSON va en
 # una invocación propia; el SARIF en otra.
@@ -12,6 +22,15 @@ docker_scan "checkmarx/kics:${KICS_VERSION}" "$W" /out scan --path /scan \
 docker_scan "checkmarx/kics:${KICS_VERSION}" "$W" /out scan --path /scan \
     --exclude-paths "$EXC" --report-formats sarif --output-path /out \
     --output-name kics-report --ignore-on-exit results >/dev/null 2>&1
+
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    rm -f "$SRC_DIR/$f.sm.dockerfile"
+    esc=$(printf '%s' "${f#./}" | sed 's/[][\.*^$/&#]/\\&/g')
+    for r in "$W/kics-report.json" "$W/kics-report.sarif"; do
+        [ -s "$r" ] && sed -i "s#${esc}\.sm\.dockerfile#${esc}#g" "$r"
+    done
+done < "$SMK_MAP"
 
 # El ruido de higiene de esquema de OpenAPI (patrón/longitud máxima sin definir, códigos
 # de respuesta faltantes, propiedades no únicas...) era ~90 % de los hallazgos de KICS
