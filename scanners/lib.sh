@@ -186,6 +186,9 @@ docker_scan() {
     fi
     docker start -a "$CID" 2>&1
     RC=$?
+    if [ "$(docker inspect -f '{{.State.OOMKilled}}' "$CID" 2>/dev/null)" = "true" ]; then
+        sm_log "ERROR: el contenedor de $IMAGE se quedó sin memoria (tope ${SCAN_MEM}); suba SCAN_MEM o reduzca el alcance"
+    fi
     CP_ERR=$(docker cp "$CID:$CONT_OUT/." "$HOST_OUT/" 2>&1)
     [ -z "$CP_ERR" ] || sm_log "ADVERTENCIA al extraer resultados: $(echo "$CP_ERR" | tail -2)"
     docker rm -v "$CID" >/dev/null 2>&1
