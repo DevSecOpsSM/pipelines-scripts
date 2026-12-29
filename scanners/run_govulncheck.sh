@@ -36,10 +36,31 @@ for MOD in $(cd /scan && find . -name go.mod -not -path '*/vendor/*' -not -path 
         GOBIN="$BIN" go install golang.org/x/vuln/cmd/govulncheck@__VER__ >/tmp/install.log 2>&1 \
             || { tail -8 /tmp/install.log; FAIL=$((FAIL+1)); continue; }
     fi
-    ( cd "/scan/$MOD" && "$BIN/govulncheck" -format json ./... >> /out/govulncheck.json 2>/tmp/err.log ) \
-        || { FAIL=$((FAIL+1)); tail -15 /tmp/err.log; continue; }
+    # Paquetes generados que no se versionan (p. ej. docs de swag init): sin ellos Go no puede
+    # cargar el módulo. Se crea un stub vacío SOLO para poder analizar y se borra al terminar.
+    MODPATH=$(awk '$1=="module"{print $2}' "/scan/$MOD/go.mod" | tr -d '\r')
+    TRY=0; OK=0
+    while [ "$TRY" -lt 4 ]; do
+        TRY=$((TRY+1))
+        if ( cd "/scan/$MOD" && "$BIN/govulncheck" -format json ./... > /tmp/gv.json 2>/tmp/err.log ); then OK=1; break; fi
+        MISS=$(sed -n "s#.*package \(${MODPATH}/[^ ]*\) is not in std.*#\1#p" /tmp/err.log | sort -u)
+        [ -n "$MISS" ] || break
+        for P in $MISS; do
+            REL=${P#"$MODPATH"/}; D="/scan/$MOD/$REL"
+            [ -e "$D" ] && continue
+            mkdir -p "$D"; NAME=$(basename "$REL")
+            { echo "package $NAME"
+              [ "$NAME" != docs ] || printf 'var SwaggerInfo = &struct {\n\tTitle, Description, Version, Host, BasePath string\n\tSchemes []string\n}{}\n'
+            } > "$D/zz_sm_stub.go"
+            echo "$D" >> /tmp/stubs.list
+            echo "[govulncheck] ADVERTENCIA: falta el paquete generado $P (no está versionado); se usa un stub vacío solo para poder analizar"
+        done
+    done
+    if [ "$OK" != 1 ]; then FAIL=$((FAIL+1)); tail -15 /tmp/err.log; continue; fi
+    cat /tmp/gv.json >> /out/govulncheck.json
     ( cd "/scan/$MOD" && "$BIN/govulncheck" -format sarif ./... > "/out/mod$N.sarif" 2>/dev/null )
 done
+[ ! -f /tmp/stubs.list ] || while read -r d; do rm -rf "$d"; done < /tmp/stubs.list
 echo "$N" > /out/modules.count; echo "$FAIL" > /out/modules.failed
 INNER
 sed -i "s#__VER__#${GOVULNCHECK_VERSION}#" "$SRC_DIR/.sm_govuln.sh"
