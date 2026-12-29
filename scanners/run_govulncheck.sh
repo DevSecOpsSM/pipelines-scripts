@@ -34,10 +34,10 @@ for MOD in $(cd /scan && find . -name go.mod -not -path '*/vendor/*' -not -path 
     echo "[govulncheck] módulo $MOD (go $HIGH)"
     if [ ! -x "$BIN/govulncheck" ]; then
         GOBIN="$BIN" go install golang.org/x/vuln/cmd/govulncheck@__VER__ >/tmp/install.log 2>&1 \
-            || { tail -4 /tmp/install.log; FAIL=$((FAIL+1)); continue; }
+            || { tail -8 /tmp/install.log; FAIL=$((FAIL+1)); continue; }
     fi
     ( cd "/scan/$MOD" && "$BIN/govulncheck" -format json ./... >> /out/govulncheck.json 2>/tmp/err.log ) \
-        || { FAIL=$((FAIL+1)); tail -3 /tmp/err.log; continue; }
+        || { FAIL=$((FAIL+1)); tail -15 /tmp/err.log; continue; }
     ( cd "/scan/$MOD" && "$BIN/govulncheck" -format sarif ./... > "/out/mod$N.sarif" 2>/dev/null )
 done
 echo "$N" > /out/modules.count; echo "$FAIL" > /out/modules.failed
@@ -45,7 +45,7 @@ INNER
 sed -i "s#__VER__#${GOVULNCHECK_VERSION}#" "$SRC_DIR/.sm_govuln.sh"
 
 DS_FLAGS="--env-file $ENVFILE -v sm_gomod:/go/pkg/mod -v sm_gocache:/root/.cache" \
-SCAN_MEM=4g docker_scan "$GO_IMAGE" "$W" /out sh /scan/.sm_govuln.sh 2>&1 | tail -15
+SCAN_MEM=4g docker_scan "$GO_IMAGE" "$W" /out sh /scan/.sm_govuln.sh 2>&1 | tail -40
 rm -f "$SRC_DIR/.sm_govuln.sh" "$ENVFILE"
 
 N=$(cat "$W/modules.count" 2>/dev/null || echo 0); F=$(cat "$W/modules.failed" 2>/dev/null || echo 0)
