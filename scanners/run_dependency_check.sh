@@ -20,8 +20,10 @@ docker volume create owasp_db_data >/dev/null 2>&1
 sm_resolve_deps
 ARGS="--scan /scan $SCAN_DEPS --exclude **/devsecops/** --exclude **/.github/** --exclude **/node_modules/** \
  --exclude **/vendor/** --exclude **/dist/** --exclude **/build/** --exclude **/target/**"
+# --nvdValidForHours 0: actualiza la base NVD en CADA corrida (por defecto DC espera 4 h desde la
+# última revisión). Así Jenkins y Actions miran la NVD al mismo minuto y dan los mismos CVE.
 NVD=""
-[ -n "${NVD_API_KEY:-}" ] && NVD="--nvdApiKey ${NVD_API_KEY} --nvdApiDelay 6000 --nvdMaxRetryCount 10"
+[ -n "${NVD_API_KEY:-}" ] && NVD="--nvdApiKey ${NVD_API_KEY} --nvdApiDelay 6000 --nvdMaxRetryCount 10 --nvdValidForHours 0"
 # Dependency-Check es una JVM: tope de 4 GB y heap explícito de 3 GB.
 export DS_FLAGS="-e JAVA_OPTS=-Xmx3g -v owasp_db_data:/usr/share/dependency-check/data"
 SCAN_MEM=4g
