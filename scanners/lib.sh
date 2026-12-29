@@ -166,6 +166,7 @@ docker_scan() {
     fi
     case "$IMAGE" in
         semgrep/*) SCAN_MEM=5g ;;
+        *gitleaks*) SCAN_MEM="${SM_GITLEAKS_MEM:-6g}" ;;  # historiales con logs enormes superan 3 GB
         *) SCAN_MEM="${SCAN_MEM:-3g}" ;;
     esac
     # shellcheck disable=SC2086
