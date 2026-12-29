@@ -145,7 +145,10 @@ if [ -z "$ES_DOTNET" ] && [ ! -s "$FLAG_WHY" ]; then
         # aplica: el servidor la excluye con sonar.coverage.exclusions.
         # maxspace: el analizador JS/TS de repos grandes necesita >1,3 GB y sin tope
         # el kernel lo mata ("Connection refused" gRPC).
-        sonar-scanner \
+        # El sonar-project.properties del repo se ignora: el pipeline fija fuentes y exclusiones
+        # (con sonar.tests del repo + sonar.sources=. Sonar falla "can't be indexed twice").
+        : > "$W/sm-empty.properties"
+        sonar-scanner -Dproject.settings="$W/sm-empty.properties" \
             -Dsonar.projectKey="${SONAR_PROJECT_KEY}" -Dsonar.projectName="${SONAR_PROJECT_KEY}" \
             -Dsonar.projectVersion="${BUILD_NUMBER:-0}" -Dsonar.host.url="${SONAR_HOST_URL}" \
             -Dsonar.sources=. -Dsonar.sourceEncoding=UTF-8 -Dsonar.scm.provider=git \
